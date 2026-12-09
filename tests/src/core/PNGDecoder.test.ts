@@ -1,0 +1,134 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { decodeBase64 } from '@orkestrel/codec'
+import { createPNGDecoder, isImageError, PNGDecoder, PNGEncoder } from '@src/core'
+import { describe, expect, it } from 'vitest'
+import {
+	buildImageFixtureCgBIPNG,
+	buildImageFixturePNG,
+	buildImageFixtureRaster,
+	captureImageFixtureError,
+} from '../../setup.js'
+import pngManifest from '../../fixtures/png/manifest.json' with { type: 'json' }
+
+describe('PNGDecoder', () => {
+	it('decodes RGB, RGBA, grayscale, grayscale-alpha, palette, 16-bit, and Adam7 PNGs', () => {
+		const rgb = buildImageFixtureRaster(7, 5)
+		const encoded = new PNGEncoder(rgb).encode()
+		const decoder = createPNGDecoder(encoded)
+		expect(decoder.header()).toStrictEqual({
+			width: 7,
+			height: 5,
+			depth: 8,
+			color: 2,
+			interlaced: false,
+		})
+		expect(decoder.chunks().map((chunk) => chunk.tag)).toStrictEqual(['IHDR', 'IDAT', 'IEND'])
+		expect(decoder.decode()).toStrictEqual(rgb)
+
+		// 1-bit grayscale 2x1: pixels 1 and 0 -> [255,255,255, 0,0,0]
+		const gray1 = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 1,
+			color: 0,
+			scanlines: Uint8Array.of(0, 0b1000_0000),
+		})
+		expect(new PNGDecoder(gray1).decode().samples).toStrictEqual(
+			Uint8Array.of(255, 255, 255, 0, 0, 0),
+		)
+
+		// 16-bit RGBA 1x1 (high bytes kept, alpha dropped)
+		const rgba16 = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 16,
+			color: 6,
+			scanlines: Uint8Array.of(0, 12, 99, 34, 88, 56, 77, 255, 0),
+		})
+		expect(new PNGDecoder(rgba16).decode().samples).toStrictEqual(Uint8Array.of(12, 34, 56))
+
+		// 8-bit Adam7 interlaced 2x2 RGB:
+		// Pass 1 (0,0 step 8,8): (0,0) = [1,2,3]
+		// Pass 2..5 empty for 2x2
+		// Pass 6 (1,0 step 2,2): (1,0) = [4,5,6]
+		// Pass 7 (0,1 step 1,2): (0,1) = [7,8,9], (1,1) = [10,11,12]
+		const adam7 = buildImageFixturePNG({
+			width: 2,
+			height: 2,
+			depth: 8,
+			color: 2,
+			interlaced: true,
+			scanlines: Uint8Array.of(0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12),
+		})
+		expect(new PNGDecoder(adam7).decode().samples).toStrictEqual(
+			Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+		)
+	})
+
+	it('supports strict W3C refusals and non-strict CgBI and trailing-stream stb_image mode', () => {
+		const cgbi = buildImageFixtureCgBIPNG(Uint8Array.of(0, 0, 1))
+		const cgbiError = captureImageFixtureError(() => new PNGDecoder(cgbi).decode())
+		expect(isImageError(cgbiError) && cgbiError.code === 'FORMAT').toBe(true)
+		const decoded = new PNGDecoder(cgbi, { strict: false, checksum: false }).decode()
+		expect(decoded.samples).toStrictEqual(Uint8Array.of(200, 100, 50, 40, 50, 60))
+
+		// Trailing inflated data past needed scanlines: refused in strict mode, ignored in non-strict mode.
+		const trailing = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 8,
+			color: 2,
+			scanlines: Uint8Array.of(0, 11, 22, 33),
+			trailingInflated: new Uint8Array(64),
+		})
+		const trailingError = captureImageFixtureError(() =>
+			new PNGDecoder(trailing, { strict: true }).decode(),
+		)
+		expect(isImageError(trailingError) && trailingError.code === 'FORMAT').toBe(true)
+		expect(new PNGDecoder(trailing, { strict: false }).decode().samples).toStrictEqual(
+			Uint8Array.of(11, 22, 33),
+		)
+	})
+
+	it('matches all 43 golden PNG fixtures bit-for-bit and refuses all 38 malformed PNG fixtures', () => {
+		const fixtureRoot = join(process.cwd(), 'tests/fixtures/png')
+		const nonStrictFiles = new Set([
+			'apple.png',
+			'bare.png',
+			'chunks.png',
+			'paletteOverlay.png',
+			'trailing.png',
+		])
+		for (const entry of pngManifest.images) {
+			const bytes = new Uint8Array(readFileSync(join(fixtureRoot, entry.file)))
+			const expected = decodeBase64(entry.samples)
+			expect(expected).toBeDefined()
+			const relaxed = new PNGDecoder(bytes, { strict: false, checksum: false }).decode()
+			expect(relaxed.width).toBe(entry.width)
+			expect(relaxed.height).toBe(entry.height)
+			expect(relaxed.samples).toStrictEqual(expected)
+		}
+		for (const entry of pngManifest.images.filter((image) => !nonStrictFiles.has(image.file))) {
+			const bytes = new Uint8Array(readFileSync(join(fixtureRoot, entry.file)))
+			const expected = decodeBase64(entry.samples)
+			expect(new PNGDecoder(bytes).decode().samples).toStrictEqual(expected)
+		}
+		for (const file of pngManifest.refusals) {
+			const bytes = new Uint8Array(readFileSync(join(fixtureRoot, file)))
+			const error = captureImageFixtureError(() => new PNGDecoder(bytes).decode())
+			expect(isImageError(error) && error.code === 'FORMAT').toBe(true)
+		}
+	})
+
+	it('enforces ImageLimits and rejects unknown nested limit keys', () => {
+		const png = new PNGEncoder(buildImageFixtureRaster(10, 10)).encode()
+		const limitError = captureImageFixtureError(() =>
+			new PNGDecoder(png, { limits: { side: 8 } }).decode(),
+		)
+		expect(isImageError(limitError) && limitError.code === 'LIMIT').toBe(true)
+		const badLimits: Record<string, unknown> = { limits: { maxSide: 8 } }
+		const argError = captureImageFixtureError(() => new PNGDecoder(png, badLimits))
+		expect(isImageError(argError) && argError.code === 'ARGUMENT').toBe(true)
+	})
+})

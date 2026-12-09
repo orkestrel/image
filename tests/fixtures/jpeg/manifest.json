@@ -1,0 +1,1947 @@
+{
+	"fetched": "2026-11-28",
+	"files": [
+		{
+			"file": "baseline.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, three components, 4:4:4",
+			"bytes": 21459,
+			"sha256": "cf03dbf986e29acf2f1ad7a0628667dc2c48f0b16ea14127f731819c7d2037d3",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 389,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "188cc815aeecfdd48d0a34be553062e8d4e9435358bdcc8952b916644395146c"
+		},
+		{
+			"file": "baseline444.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.444.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, three components, 4:4:4, quality 50",
+			"bytes": 4032,
+			"sha256": "3d4d5cec0cc716de2481846d0881f06f16010bee523b66ee1724894693b6462b",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "ca3370b1210feb874f750fd4f49f76545f746461285169f7fed0327a9c59aad7"
+		},
+		{
+			"file": "baseline422.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.422.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, three components, 4:2:2",
+			"bytes": 3608,
+			"sha256": "e3a4dc7dd27f82a8fbe233110c565245932cdc5fcc194dfaf27270ca4fe3432c",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "b91a229b0c74eb0a1b5ddde9871377ee5d190a7e558e5e4595537b6c83a683c3"
+		},
+		{
+			"file": "baseline420.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.420.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, three components, 4:2:0",
+			"bytes": 3407,
+			"sha256": "e4ef3702b2b18db49b25702e3f04ad4dbaa71d2a2cb1f21f3a75a195f6007c80",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "22ca4a8ca803768bf0d56a5af3a07f54add382d08267eaa3deaa5e2c5300fea8"
+		},
+		{
+			"file": "baseline440.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.440.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, three components, 4:4:0",
+			"bytes": 3662,
+			"sha256": "8b1918438e7184e46aba0baa35ba52ffe247b2a7be2178d29a0c02b8ad1c755f",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "3a1763aa3fd0203091ef3aadfcacc3852b06095ec9444577f27c79130b2bf52c"
+		},
+		{
+			"file": "baseline411.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.411.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, three components, 4:1:1",
+			"bytes": 3362,
+			"sha256": "44681d7d4796fbd9692c2c9b09e393f2b27be1eed57d94a77cd68811ca2a51d9",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 4,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "eeb700a2ef0107f8d104242099a1f9e677be043a5e2a79c18a36e758626b762c"
+		},
+		{
+			"file": "baseline410.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.410.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, three components, 4:1:0",
+			"bytes": 3259,
+			"sha256": "1fb2b10f3bdfc6156b651b4fc24e44a9e434a7a6d49cb5962b92af59f6d4e412",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 4,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "19b02bcd625d49f9e1e24d81f84e418eb425d2c19902cd7d46c24cab2a8526d0"
+		},
+		{
+			"file": "baseline221212.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.221212.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, factors 2x2, 1x2, and 1x2",
+			"bytes": 19263,
+			"sha256": "bec6b130800bbf68e6f9bd544001b5086edefbcceaa7d4361e8d357c5885b1cd",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 2
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 2
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "f2e65a917ff7b0bf08aa61fb372c2f698a93b31146f153a84455cc5cc9265c67"
+		},
+		{
+			"file": "progressive.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of baseline.jpg",
+			"bytes": 20732,
+			"sha256": "25bf79171c63cb86856a922450750dcba3a9b93c5f512a3a9a2219af5726c6c2",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 239,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 998,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1954,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 4517,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 7454,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 11602,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 12980,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 13128,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 15631,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 18170,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "188cc815aeecfdd48d0a34be553062e8d4e9435358bdcc8952b916644395146c"
+		},
+		{
+			"file": "progressive444.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.444.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of baseline444.jpg",
+			"bytes": 3935,
+			"sha256": "78861842aa93da24caf39011cc54c767ab599392171da592032c983a70f49a7a",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 231,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 631,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 988,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1178,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1356,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1669,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 2193,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2333,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2639,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2943,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "0e84bc66e90b4b0280a490280c7537edf763e6479715189b177e2e44d3c6a920"
+		},
+		{
+			"file": "progressive422.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.422.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of baseline422.jpg",
+			"bytes": 3506,
+			"sha256": "9b6d2329b239c73f557d6a864242e8e92a7796a4aae61f714c593705339d6fe2",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 231,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 563,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 919,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1048,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1184,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1497,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 2021,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2133,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2322,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2514,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "b3a20e35d73e91f878c26bc2a77f5f37c773c383f35598a3f62440098284d766"
+		},
+		{
+			"file": "progressive420.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.420.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of baseline420.jpg",
+			"bytes": 3279,
+			"sha256": "d9b218232d5ec6f2c3f4dfcd058eaf87ba7f8e37cb6899c82f5253ed12a13053",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 231,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 527,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 882,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 980,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1088,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1401,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 1925,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2022,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2147,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2287,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "80f6632d260e28161a60782c62676c45bf180865fd67034924353ad7d4cb2612"
+		},
+		{
+			"file": "progressive440.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.440.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of baseline440.jpg",
+			"bytes": 3529,
+			"sha256": "6f5983167daaaa2baaed30ce3a6ea74a9bf753940db535d804f5d722db83f90e",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 231,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 574,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 930,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1060,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1203,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1516,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 2040,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2153,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2346,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2537,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "437f8ee1382a3f8b78d6b56450636d6184140f19cfd85e6fc463f63df7ade584"
+		},
+		{
+			"file": "progressive411.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.411.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of baseline411.jpg",
+			"bytes": 3251,
+			"sha256": "ba8f25be9e54dc674e3d74c8ad2f1cb25dddf2a015d33ecc9da22e6680f8ef50",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 4,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 231,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 506,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 861,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 962,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1070,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1383,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 1907,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2000,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2129,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2259,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "97f856995ad8d4b4abce5f64a57f5e07cf371aa3ad773fb4941a1b209d30dfdc"
+		},
+		{
+			"file": "progressive410.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.q50.410.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of baseline410.jpg",
+			"bytes": 3125,
+			"sha256": "3d10b983c9ac516c87efc3c5d6c5d8824414b2aca1117058adc26a115ed98dc4",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 4,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 231,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 491,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 845,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 922,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 1017,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1330,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 1854,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 1942,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2032,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 2133,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "e299b72c3ceebcc8936233271cbd378118b9410e947862b7d3a65ad05ebaa671"
+		},
+		{
+			"file": "interleaved.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.separate.dc.progression.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive, 4:2:0, interleaved DC scans",
+			"bytes": 14288,
+			"sha256": "50e22e687391d058601322be8c1a9e46d09a23e1f8b408961d35f045fd18f1d8",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 239,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 739,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1687,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 3153,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 4648,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 8796,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 10174,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 10281,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 10964,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 11726,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "2e7ece19a428846bedeb2a2ee22362a57ed8f3bd1f1106152c262b7dd1f8bc7a"
+		},
+		{
+			"file": "separate.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.separate.dc.progression.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of interleaved.jpg, one DC scan per component",
+			"bytes": 14312,
+			"sha256": "2daf3f438bd1bdcb5a70906cbada1d9ee7202610d372aa455ad564c0e0672fdc",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 209,
+					"components": [1],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 521,
+					"components": [2],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 628,
+					"components": [3],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 752,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1700,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 3166,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 4661,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 8809,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 10187,
+					"components": [1],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 10228,
+					"components": [2],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 10247,
+					"components": [3],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 10305,
+					"components": [3],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 10988,
+					"components": [2],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 11750,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "8f3af38a0ce7704139694dee3a3d81da6ecfa49f2b6dacb179289498a530dcfc"
+		},
+		{
+			"file": "gray.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-005.gray.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, one component",
+			"bytes": 5618,
+			"sha256": "29e745eabbc435987127ae43f2e4af059f844d017224bf54f02d750073cd912e",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 208,
+					"components": [1],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "cb9cd2cf99f973fdb10066bd64cf2326957f4c6cc40f726adcb4a27e24005c65"
+		},
+		{
+			"file": "grayQuality.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-005.gray.q50.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, one component, quality 50",
+			"bytes": 2782,
+			"sha256": "4ef94f2c7ab30af85f6f642abd0b64e362539ca1f084f6e309278858d4039424",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 318,
+					"components": [1],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "121a0d37ac6e16c9980c676a82166159c7f6077a2b8757a52c7ca32ac0e94754"
+		},
+		{
+			"file": "grayProgressive.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-005.gray.q50.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of grayQuality.jpg",
+			"bytes": 2699,
+			"sha256": "a22ad1a99e6f3d7778cc0dcf0d146de7e2cb8bfc7d8c793f4b7d8eb316f29e5c",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 130,
+					"components": [1],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 347,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 797,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1055,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 1644,
+					"components": [1],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 1725,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "9fd7f1ce3517b934e18ad869c721d798d935ab9ca31e050510b333c3c3c52c27"
+		},
+		{
+			"file": "grayBlocks.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-005.gray.q50.2x2.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "baseline, one component with factors 2x2",
+			"bytes": 2782,
+			"sha256": "85d457f82e1577e65c4d74e835febe2bcce461eea43340659572c8dff1c8499b",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 318,
+					"components": [1],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "121a0d37ac6e16c9980c676a82166159c7f6077a2b8757a52c7ca32ac0e94754"
+		},
+		{
+			"file": "grayBlocksProgressive.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-005.gray.q50.2x2.progressive.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "progressive twin of grayBlocks.jpg",
+			"bytes": 2699,
+			"sha256": "d051b4463cde7a721f13c21ad13b0dec49c8de7b52af7e2863820804e2584b4f",
+			"frame": {
+				"marker": 194,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 130,
+					"components": [1],
+					"start": 0,
+					"end": 0,
+					"high": 0,
+					"low": 1
+				},
+				{
+					"offset": 347,
+					"components": [1],
+					"start": 1,
+					"end": 5,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 797,
+					"components": [1],
+					"start": 6,
+					"end": 63,
+					"high": 0,
+					"low": 2
+				},
+				{
+					"offset": 1055,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 2,
+					"low": 1
+				},
+				{
+					"offset": 1644,
+					"components": [1],
+					"start": 0,
+					"end": 0,
+					"high": 1,
+					"low": 0
+				},
+				{
+					"offset": 1725,
+					"components": [1],
+					"start": 1,
+					"end": 63,
+					"high": 1,
+					"low": 0
+				}
+			],
+			"decoded": "9fd7f1ce3517b934e18ad869c721d798d935ab9ca31e050510b333c3c3c52c27"
+		},
+		{
+			"file": "restart.jpg",
+			"url": "https://raw.githubusercontent.com/image-rs/jpeg-decoder/v0.3.1/tests/reftest/images/restarts.jpg",
+			"licence": "MIT OR Apache-2.0, the jpeg-decoder licences: https://github.com/image-rs/jpeg-decoder/blob/v0.3.1/LICENSE-MIT",
+			"variant": "restart markers",
+			"bytes": 1438,
+			"sha256": "938a8107def3aca05261dccbc91a29cc31e98688c90f3ede200cb3f142030e8b",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 33,
+				"width": 33,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 5,
+			"scans": [
+				{
+					"offset": 364,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "cfdc18cde77c751b3ee40897f62f4aae7d0df7b9e238abc50a5670c05fe88e14"
+		},
+		{
+			"file": "rgb.jpg",
+			"url": "https://raw.githubusercontent.com/image-rs/jpeg-decoder/v0.3.1/tests/reftest/images/rgb.jpg",
+			"licence": "MIT OR Apache-2.0, the jpeg-decoder licences: https://github.com/image-rs/jpeg-decoder/blob/v0.3.1/LICENSE-MIT",
+			"variant": "three components stored as red, green, and blue",
+			"bytes": 148263,
+			"sha256": "35f1fcee1a93fbc6e30a945c661fd966e0962f60e0ef40729b8d9e76cabaadfc",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 333,
+				"width": 500,
+				"components": [
+					{
+						"id": 82,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 71,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 66,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 322,
+					"components": [82, 71, 66],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "2e2d386ad65f9e3b30b5f279728a194aafc145f38308655bd9dca4643f20ce05"
+		},
+		{
+			"file": "original.jpg",
+			"url": "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.0.4/testimages/testorig.jpg",
+			"licence": "IJG License and BSD-3-Clause, the libjpeg-turbo licences: https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.0.4/LICENSE.md",
+			"variant": "baseline, three components, 4:2:0, 227 by 149, from libjpeg's test set",
+			"bytes": 5770,
+			"sha256": "acc6ec555d41d15b368320edaa3b20958ee6fa97cb6e4a18d1213d5ae8bec73b",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 149,
+				"width": 227,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 609,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "259ba8e02e9a4bba5c47c381fdd59c5c0836fb8887103514a18c230bfa6c8c3f"
+		},
+		{
+			"file": "cmyk.jpg",
+			"url": "https://raw.githubusercontent.com/golang/go/go1.23.0/src/image/testdata/video-001.cmyk.jpeg",
+			"licence": "BSD-3-Clause, the Go project licence: https://github.com/golang/go/blob/go1.23.0/LICENSE",
+			"variant": "four components, CMYK under an Adobe transform of 0, with a JFIF segment",
+			"bytes": 19477,
+			"sha256": "323ac0779011f0e5581af8622898d7300d65746061292718ccb6c00685e5e0b5",
+			"frame": {
+				"marker": 192,
+				"precision": 8,
+				"height": 103,
+				"width": 150,
+				"components": [
+					{
+						"id": 67,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 77,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 89,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 75,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 245,
+					"components": [67, 77, 89, 75],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			],
+			"decoded": "0b1c75bd17f4ef8210e510128873ce26911ddc52befaaba9cab512f4f289c308"
+		}
+	],
+	"refusals": [
+		{
+			"file": "precision.jpg",
+			"url": "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.0.4/testimages/testorig12.jpg",
+			"licence": "IJG License and BSD-3-Clause, the libjpeg-turbo licences: https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.0.4/LICENSE.md",
+			"variant": "12-bit samples, refused",
+			"bytes": 12394,
+			"sha256": "34790770f76db8e60a7765b52ca4edf5f16bc21bcb8c6045ca2efef39a8a013e",
+			"frame": {
+				"marker": 193,
+				"precision": 12,
+				"height": 149,
+				"width": 227,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 397,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			]
+		},
+		{
+			"file": "arithmetic.jpg",
+			"url": "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.0.4/testimages/testimgari.jpg",
+			"licence": "IJG License and BSD-3-Clause, the libjpeg-turbo licences: https://github.com/libjpeg-turbo/libjpeg-turbo/blob/3.0.4/LICENSE.md",
+			"variant": "arithmetic coding, refused",
+			"bytes": 5126,
+			"sha256": "4672c7f08864cd0a8c73a4fa4b66ca32b635d38464551c1ecf06564ae8c89b38",
+			"frame": {
+				"marker": 201,
+				"precision": 8,
+				"height": 149,
+				"width": 227,
+				"components": [
+					{
+						"id": 1,
+						"horizontal": 2,
+						"vertical": 2
+					},
+					{
+						"id": 2,
+						"horizontal": 1,
+						"vertical": 1
+					},
+					{
+						"id": 3,
+						"horizontal": 1,
+						"vertical": 1
+					}
+				]
+			},
+			"interval": 0,
+			"scans": [
+				{
+					"offset": 189,
+					"components": [1, 2, 3],
+					"start": 0,
+					"end": 63,
+					"high": 0,
+					"low": 0
+				}
+			]
+		}
+	],
+	"variants": [
+		{
+			"file": "cmyk.jpg",
+			"offset": 35,
+			"value": 2,
+			"variant": "YCCK: the Adobe transform set to 2",
+			"decoded": "648a715dbff0c84318b5129736f533665680836d92d4aee17bd8ee5bae55c837"
+		},
+		{
+			"file": "cmyk.jpg",
+			"offset": 35,
+			"value": 1,
+			"variant": "YCbCr with the fourth component ignored: the Adobe transform set to 1",
+			"decoded": "013693fb476ce67b6aa03f6012de5b3d5ac2931b1243113e452e55061e77001e"
+		},
+		{
+			"file": "cmyk.jpg",
+			"offset": 24,
+			"value": 97,
+			"variant": "YCbCr with the fourth component ignored: no Adobe segment, its tag's first byte set to a",
+			"decoded": "013693fb476ce67b6aa03f6012de5b3d5ac2931b1243113e452e55061e77001e"
+		}
+	]
+}

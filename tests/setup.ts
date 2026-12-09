@@ -1,0 +1,440 @@
+import type { Raster } from '@src/core'
+import { buildPNGChunk, DeflateEncoder, PNG_SIGNATURE } from '@src/core'
+
+/**
+ * Builds a deterministic RGB24 gradient raster for codec and transform tests.
+ *
+ * @param width - Image width in pixels
+ * @param height - Image height in pixels
+ * @returns Deterministic RGB24 raster
+ */
+export function buildImageFixtureRaster(width: number, height: number): Raster<ArrayBuffer> {
+	const samples = new Uint8Array(width * height * 3)
+	for (let y = 0; y < height; y += 1) {
+		for (let x = 0; x < width; x += 1) {
+			const offset = (y * width + x) * 3
+			samples[offset] = (x * 37 + y * 13 + 7) & 255
+			samples[offset + 1] = (x * 11 + y * 43 + 19) & 255
+			samples[offset + 2] = (x * 23 + y * 29 + 53) & 255
+		}
+	}
+	return { width, height, samples }
+}
+
+/**
+ * Concatenates multiple `Uint8Array` slices into one owned `Uint8Array<ArrayBuffer>`.
+ *
+ * @param parts - Ordered byte slices
+ * @returns Joined byte buffer
+ */
+export function joinImageFixtureBytes(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+	const total = parts.reduce((sum, part) => sum + part.length, 0)
+	const output = new Uint8Array(total)
+	let offset = 0
+	for (let index = 0; index < parts.length; index += 1) {
+		const part = parts[index]
+		if (part !== undefined) {
+			output.set(part, offset)
+			offset += part.length
+		}
+	}
+	return output
+}
+
+/**
+ * Builds one raw PNG chunk with an explicit 32-bit CRC value (valid or corrupted).
+ *
+ * @param tag - Four-character ASCII chunk identifier
+ * @param body - Chunk body bytes
+ * @param crc - Unsigned 32-bit CRC value to stamp
+ * @returns Framed chunk bytes
+ */
+export function buildImageFixtureRawChunk(
+	tag: string,
+	body: Uint8Array,
+	crc: number,
+): Uint8Array<ArrayBuffer> {
+	const chunk = new Uint8Array(12 + body.length)
+	const view = new DataView(chunk.buffer)
+	view.setUint32(0, body.length, false)
+	for (let index = 0; index < 4; index += 1) {
+		chunk[4 + index] = tag.charCodeAt(index)
+	}
+	chunk.set(body, 8)
+	view.setUint32(8 + body.length, crc >>> 0, false)
+	return chunk
+}
+
+/**
+ * Builds a valid PNG file for any W3C colour type, bit depth, interlace mode, and optional palette.
+ *
+ * @param options - PNG header parameters and raw scanline bytes
+ * @returns Complete valid PNG bytes
+ */
+export function buildImageFixturePNG(options: {
+	readonly width: number
+	readonly height: number
+	readonly depth: number
+	readonly color: number
+	readonly interlaced?: boolean
+	readonly scanlines: Uint8Array
+	readonly palette?: Uint8Array
+	readonly trailingInflated?: Uint8Array
+}): Uint8Array<ArrayBuffer> {
+	const ihdr = new Uint8Array(13)
+	const view = new DataView(ihdr.buffer)
+	view.setUint32(0, options.width, false)
+	view.setUint32(4, options.height, false)
+	ihdr[8] = options.depth
+	ihdr[9] = options.color
+	ihdr[12] = options.interlaced ? 1 : 0
+	const streamInput =
+		options.trailingInflated !== undefined
+			? joinImageFixtureBytes([options.scanlines, options.trailingInflated])
+			: options.scanlines
+	const compressed = new DeflateEncoder(streamInput).compress()
+	const chunks: Uint8Array[] = [
+		Uint8Array.from(PNG_SIGNATURE),
+		buildPNGChunk('IHDR', ihdr),
+		...(options.palette !== undefined ? [buildPNGChunk('PLTE', options.palette)] : []),
+		buildPNGChunk('IDAT', compressed),
+		buildPNGChunk('IEND', new Uint8Array(0)),
+	]
+	return joinImageFixtureBytes(chunks)
+}
+
+/**
+ * Builds a non-standard `stb_image`-compatible PNG exercising Apple `CgBI`, multi-`PLTE`, non-consecutive `IDAT`, bad CRCs, and bare `IEND`.
+ *
+ * @param scanlines - Uncompressed filtered scanlines for a 2x1 palette image
+ * @returns Non-strict `CgBI` PNG bytes
+ */
+export function buildImageFixtureCgBIPNG(scanlines: Uint8Array): Uint8Array<ArrayBuffer> {
+	const ihdr = new Uint8Array(13)
+	const view = new DataView(ihdr.buffer)
+	view.setUint32(0, 2, false)
+	view.setUint32(4, 1, false)
+	ihdr[8] = 8
+	ihdr[9] = 3
+	const rawDeflate = new DeflateEncoder(scanlines).raw()
+	const firstHalf = rawDeflate.subarray(0, Math.max(1, Math.floor(rawDeflate.length / 2)))
+	const secondHalf = rawDeflate.subarray(firstHalf.length)
+	const bareIend = Uint8Array.of(0, 0, 0, 0, 73, 69, 78, 68)
+	return joinImageFixtureBytes([
+		Uint8Array.from(PNG_SIGNATURE),
+		buildImageFixtureRawChunk('CgBI', Uint8Array.of(0x30, 0x00, 0x20, 0x06), 0),
+		buildImageFixtureRawChunk('IHDR', ihdr, 0),
+		buildImageFixtureRawChunk('PLTE', Uint8Array.of(10, 20, 30, 40, 50, 60), 0),
+		buildImageFixtureRawChunk('PLTE', Uint8Array.of(200, 100, 50), 0),
+		buildImageFixtureRawChunk('IDAT', firstHalf, 0),
+		buildImageFixtureRawChunk('tEXt', Uint8Array.of(65, 0, 66), 0),
+		buildImageFixtureRawChunk('IDAT', secondHalf, 0),
+		bareIend,
+	])
+}
+
+/**
+ * Builds a minimal valid GIF89a header with the requested logical screen dimensions.
+ *
+ * @param width - Logical screen width
+ * @param height - Logical screen height
+ * @returns GIF89a bytes
+ */
+export function buildImageFixtureGIF(width: number, height: number): Uint8Array<ArrayBuffer> {
+	const bytes = new Uint8Array(14)
+	bytes.set([0x47, 0x49, 0x46, 0x38, 0x39, 0x61], 0)
+	const view = new DataView(bytes.buffer)
+	view.setUint16(6, width, true)
+	view.setUint16(8, height, true)
+	bytes[13] = 0x3b
+	return bytes
+}
+
+/**
+ * Builds a minimal valid WebP header chunk (`VP8 `, `VP8L`, or `VP8X`) with the requested dimensions.
+ *
+ * @param variant - WebP chunk layout variant
+ * @param width - Canvas width in pixels
+ * @param height - Canvas height in pixels
+ * @returns WebP header bytes
+ */
+export function buildImageFixtureWebP(
+	variant: 'vp8' | 'vp8l' | 'vp8x',
+	width: number,
+	height: number,
+): Uint8Array<ArrayBuffer> {
+	const bytes = new Uint8Array(30)
+	const view = new DataView(bytes.buffer)
+	bytes.set([0x52, 0x49, 0x46, 0x46], 0)
+	view.setUint32(4, 22, true)
+	bytes.set([0x57, 0x45, 0x42, 0x50], 8)
+	if (variant === 'vp8') {
+		bytes.set([0x56, 0x50, 0x38, 0x20], 12)
+		view.setUint32(16, 10, true)
+		bytes.set([0x9d, 0x01, 0x2a], 23)
+		view.setUint16(26, width & 0x3fff, true)
+		view.setUint16(28, height & 0x3fff, true)
+		return bytes
+	}
+	if (variant === 'vp8l') {
+		bytes.set([0x56, 0x50, 0x38, 0x4c], 12)
+		view.setUint32(16, 5, true)
+		bytes[20] = 0x2f
+		const packed = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14)
+		view.setUint32(21, packed >>> 0, true)
+		return bytes.slice(0, 25)
+	}
+	bytes.set([0x56, 0x50, 0x38, 0x58], 12)
+	view.setUint32(16, 10, true)
+	const wMinus = width - 1
+	const hMinus = height - 1
+	bytes[24] = wMinus & 0xff
+	bytes[25] = (wMinus >>> 8) & 0xff
+	bytes[26] = (wMinus >>> 16) & 0xff
+	bytes[27] = hMinus & 0xff
+	bytes[28] = (hMinus >>> 8) & 0xff
+	bytes[29] = (hMinus >>> 16) & 0xff
+	return bytes
+}
+
+/**
+ * Builds a minimal valid baseline JPEG image (1, 3, or 4 components) with DC-only 8x8 blocks.
+ *
+ * @param options - Component layout, optional Adobe/JFIF markers, optional DRI, and optional EOI omission
+ * @returns Valid JPEG byte stream
+ */
+export function buildImageFixtureJPEG(options?: {
+	readonly width?: number
+	readonly height?: number
+	readonly components?: readonly [
+		...Array<{ readonly id: number; readonly h: number; readonly v: number }>,
+	]
+	readonly jfif?: boolean
+	readonly adobeTransform?: number
+	readonly progressive?: boolean
+	readonly omitEOI?: boolean
+	readonly duplicateSOF?: boolean
+	readonly precision?: number
+	readonly sofMarker?: number
+	readonly restartInterval?: number
+	readonly headerOnly?: boolean
+}): Uint8Array<ArrayBuffer> {
+	const width = options?.width ?? 8
+	const height = options?.height ?? 8
+	const comps = options?.components ?? [{ id: 1, h: 1, v: 1 }]
+	const precision = options?.precision ?? 8
+	const sofMarker = options?.sofMarker ?? (options?.progressive ? 0xc2 : 0xc0)
+
+	const dqt = new Uint8Array(69)
+	dqt[0] = 0xff
+	dqt[1] = 0xdb
+	dqt[2] = 0x00
+	dqt[3] = 67
+	dqt[4] = 0x00
+	dqt.fill(1, 5, 69)
+
+	// Minimal DHT: DC table 0 has 1-bit code 0 -> symbol 0; AC table 0 has 1-bit code 0 -> EOB (0x00)
+	const dhtDC = Uint8Array.of(
+		0xff,
+		0xc4,
+		0x00,
+		20,
+		0x00,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0x00,
+	)
+	const dhtAC = Uint8Array.of(
+		0xff,
+		0xc4,
+		0x00,
+		20,
+		0x10,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0x00,
+	)
+
+	const sofLen = 8 + 3 * comps.length
+	const sof = new Uint8Array(2 + sofLen)
+	sof[0] = 0xff
+	sof[1] = sofMarker
+	sof[2] = (sofLen >>> 8) & 0xff
+	sof[3] = sofLen & 0xff
+	sof[4] = precision
+	sof[5] = (height >>> 8) & 0xff
+	sof[6] = height & 0xff
+	sof[7] = (width >>> 8) & 0xff
+	sof[8] = width & 0xff
+	sof[9] = comps.length
+	for (let index = 0; index < comps.length; index += 1) {
+		const comp = comps[index]
+		if (comp !== undefined) {
+			sof[10 + index * 3] = comp.id
+			sof[10 + index * 3 + 1] = ((comp.h & 15) << 4) | (comp.v & 15)
+			sof[10 + index * 3 + 2] = 0
+		}
+	}
+
+	const app0 = options?.jfif
+		? Uint8Array.of(0xff, 0xe0, 0x00, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0)
+		: new Uint8Array(0)
+	const app14 =
+		options?.adobeTransform !== undefined
+			? Uint8Array.of(
+					0xff,
+					0xee,
+					0x00,
+					14,
+					0x41,
+					0x64,
+					0x6f,
+					0x62,
+					0x65,
+					0,
+					0,
+					100,
+					0,
+					0,
+					0,
+					options.adobeTransform & 0xff,
+				)
+			: new Uint8Array(0)
+	const dri =
+		options?.restartInterval !== undefined
+			? Uint8Array.of(
+					0xff,
+					0xdd,
+					0x00,
+					4,
+					(options.restartInterval >>> 8) & 0xff,
+					options.restartInterval & 0xff,
+				)
+			: new Uint8Array(0)
+
+	const sosLen = 6 + 2 * comps.length
+	const sos = new Uint8Array(2 + sosLen)
+	sos[0] = 0xff
+	sos[1] = 0xda
+	sos[2] = (sosLen >>> 8) & 0xff
+	sos[3] = sosLen & 0xff
+	sos[4] = comps.length
+	for (let index = 0; index < comps.length; index += 1) {
+		const comp = comps[index]
+		if (comp !== undefined) {
+			sos[5 + index * 2] = comp.id
+			sos[5 + index * 2 + 1] = 0x00
+		}
+	}
+	sos[5 + comps.length * 2] = 0
+	sos[6 + comps.length * 2] = options?.progressive ? 0 : 63
+	sos[7 + comps.length * 2] = 0
+
+	// Entropy bytes: all-zero bits decode DC diff=0 and AC EOB cleanly for every MCU block.
+	const maxH = Math.max(1, ...comps.map((c) => c.h))
+	const maxV = Math.max(1, ...comps.map((c) => c.v))
+	const mcuCols = Math.ceil(width / (maxH * 8))
+	const mcuRows = Math.ceil(height / (maxV * 8))
+	const blocksPerMcu = comps.reduce((sum, c) => sum + c.h * c.v, 0)
+	const totalMcus = mcuCols * mcuRows
+	const bitsPerBlock = options?.progressive ? 1 : 2
+	const entropyParts: Uint8Array[] = []
+	if (options?.headerOnly) {
+		entropyParts.push(Uint8Array.of(0))
+	} else if (options?.restartInterval !== undefined && options.restartInterval > 0) {
+		const interval = options.restartInterval
+		const bytesPerSegment = Math.ceil((interval * blocksPerMcu * bitsPerBlock) / 8)
+		let rst = 0
+		for (let mcu = 0; mcu < totalMcus; mcu += interval) {
+			entropyParts.push(new Uint8Array(Math.max(1, bytesPerSegment)))
+			if (mcu + interval < totalMcus) {
+				entropyParts.push(Uint8Array.of(0xff, 0xd0 + (rst & 7)))
+				rst += 1
+			}
+		}
+	} else {
+		const totalBytes = Math.ceil((totalMcus * blocksPerMcu * bitsPerBlock) / 8)
+		entropyParts.push(new Uint8Array(Math.max(1, totalBytes)))
+	}
+
+	const eoi = options?.omitEOI ? new Uint8Array(0) : Uint8Array.of(0xff, 0xd9)
+	return joinImageFixtureBytes([
+		Uint8Array.of(0xff, 0xd8),
+		app0,
+		app14,
+		dqt,
+		dhtDC,
+		dhtAC,
+		dri,
+		sof,
+		...(options?.duplicateSOF ? [sof] : []),
+		sos,
+		...entropyParts,
+		eoi,
+	])
+}
+
+/**
+ * Builds a highly compressible zlib stream of `size` zero bytes for zip-bomb limit testing.
+ *
+ * @param size - Uncompressed zero-byte count
+ * @returns Compressed RFC 1950 zlib bytes
+ */
+export function buildImageFixtureZipBomb(size: number): Uint8Array<ArrayBuffer> {
+	return new DeflateEncoder(new Uint8Array(size)).compress()
+}
+
+/**
+ * Runs a synchronous callback and returns the thrown value, or `undefined` if it did not throw.
+ *
+ * @param action - Synchronous callback expected to throw
+ * @returns Thrown value or `undefined`
+ */
+export function captureImageFixtureError(action: () => unknown): unknown {
+	try {
+		action()
+		return undefined
+	} catch (error) {
+		return error
+	}
+}
+
+/**
+ * Yields an ordered list of raster strips asynchronously for streaming PNG tests.
+ *
+ * @param strips - Ordered RGB24 strips
+ * @returns Async iterable yielding each strip in order
+ */
+export async function* yieldImageFixtureStrips(strips: readonly Raster[]): AsyncIterable<Raster> {
+	for (const strip of strips) {
+		yield strip
+	}
+}

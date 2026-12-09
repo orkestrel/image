@@ -1,0 +1,174 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { decodeBase64 } from '@orkestrel/codec'
+import { createScratch } from '@orkestrel/test/server'
+import {
+	computeCRC32,
+	DeflateEncoder,
+	InflateDecoder,
+	isImageError,
+	PNGDecoder,
+	PNGEncoder,
+} from '@src/core'
+import {
+	buildNativePNGChunk,
+	computeNativeCRC32,
+	createNativePNGDecoder,
+	createNativePNGEncoder,
+	createNativeRasterDecoder,
+	deflateNative,
+	deflateNativeRaw,
+	inflateNative,
+	inflateNativeRaw,
+	isImageFileReadOptions,
+	isNativeDeflateOptions,
+	isNativeInflateOptions,
+	isNativePNGDecoderOptions,
+	isNativePNGEncoderOptions,
+	isNativeRasterDecoderOptions,
+	NativePNGDecoder,
+	NativePNGEncoder,
+	NativeRasterDecoder,
+	readImageFile,
+	scanNativePNGChunks,
+	writeImageFile,
+} from '@src/server'
+import { describe, expect, it } from 'vitest'
+import {
+	buildImageFixtureCgBIPNG,
+	buildImageFixtureGIF,
+	buildImageFixtureJPEG,
+	buildImageFixtureRaster,
+	buildImageFixtureZipBomb,
+	captureImageFixtureError,
+} from '../../setup.js'
+import pngManifest from '../../fixtures/png/manifest.json' with { type: 'json' }
+
+describe('src server image surface', () => {
+	it('validates server option guards and rejects undeclared own keys', () => {
+		expect(isNativeInflateOptions({ limit: 4096 })).toBe(true)
+		expect(isNativeInflateOptions({ limit: 4096, extra: 1 })).toBe(false)
+		expect(isNativeDeflateOptions({ level: 6 })).toBe(true)
+		expect(isNativeDeflateOptions({ level: 0 })).toBe(false)
+		expect(isNativePNGDecoderOptions({ checksum: true, strict: true, limits: { side: 100 } })).toBe(
+			true,
+		)
+		expect(isNativePNGDecoderOptions({ extra: 1 })).toBe(false)
+		expect(isNativePNGEncoderOptions({ level: 6, filter: 0 })).toBe(true)
+		expect(isNativePNGEncoderOptions({ filtered: false })).toBe(false)
+		expect(
+			isNativeRasterDecoderOptions({
+				png: { strict: false },
+				jpeg: { complete: false },
+				limits: { pixels: 100 },
+			}),
+		).toBe(true)
+		expect(isNativeRasterDecoderOptions({ complete: false })).toBe(false)
+		expect(isImageFileReadOptions({ limits: { bytes: 1024 } })).toBe(true)
+		expect(isImageFileReadOptions({ limits: { maxBytes: 1024 } })).toBe(false)
+	})
+
+	it('matches pure-core CRC-32 and zlib deflate/inflate and maps zip bombs to LIMIT', () => {
+		const sample = new TextEncoder().encode('orkestrel native zlib parity bytes')
+		expect(computeNativeCRC32(sample)).toBe(computeCRC32(sample))
+		const partial = computeNativeCRC32(sample.subarray(0, 10))
+		expect(computeNativeCRC32(sample.subarray(10), partial)).toBe(computeCRC32(sample))
+
+		const z = deflateNative(sample, { level: 6 })
+		const raw = deflateNativeRaw(sample, { level: 6 })
+		expect(inflateNative(z)).toStrictEqual(sample)
+		expect(inflateNativeRaw(raw)).toStrictEqual(sample)
+		expect(new InflateDecoder(z).decompress()).toStrictEqual(sample)
+		expect(inflateNative(new DeflateEncoder(sample).compress())).toStrictEqual(sample)
+
+		const bomb = buildImageFixtureZipBomb(131_072)
+		const bombError = captureImageFixtureError(() => inflateNative(bomb, { limit: 1024 }))
+		expect(isImageError(bombError) && bombError.code === 'LIMIT').toBe(true)
+		const corruptError = captureImageFixtureError(() =>
+			inflateNative(Uint8Array.of(0x78, 0x9c, 0xff, 0xff)),
+		)
+		expect(isImageError(corruptError) && corruptError.code === 'FORMAT').toBe(true)
+	})
+
+	it('encodes and decodes PNGs and multi-format rasters natively on Node', () => {
+		const raster = buildImageFixtureRaster(10, 7)
+		const adaptive = createNativePNGEncoder(raster, { level: 6 }).encode()
+		const filterZero = new NativePNGEncoder(raster, { filter: 0, level: 1 }).encode()
+		const stored = new NativePNGEncoder(raster).stored()
+		const corePNG = new PNGEncoder(raster).encode()
+
+		expect(buildNativePNGChunk('IEND', new Uint8Array(0)).length).toBe(12)
+		expect(scanNativePNGChunks(adaptive).map((chunk) => chunk.tag)).toStrictEqual([
+			'IHDR',
+			'IDAT',
+			'IEND',
+		])
+		expect(createNativePNGDecoder(adaptive).decode()).toStrictEqual(raster)
+		expect(new NativePNGDecoder(filterZero).decode()).toStrictEqual(raster)
+		expect(new NativePNGDecoder(stored).decode()).toStrictEqual(raster)
+		expect(new PNGDecoder(adaptive).decode()).toStrictEqual(raster)
+		expect(new NativePNGDecoder(corePNG).header()).toStrictEqual({
+			width: 10,
+			height: 7,
+			depth: 8,
+			color: 2,
+			interlaced: false,
+		})
+
+		const cgbi = buildImageFixtureCgBIPNG(Uint8Array.of(0, 0, 1))
+		expect(
+			new NativePNGDecoder(cgbi, { strict: false, checksum: false }).decode().samples,
+		).toStrictEqual(Uint8Array.of(200, 100, 50, 40, 50, 60))
+
+		const fixtureRoot = join(process.cwd(), 'tests/fixtures/png')
+		for (const entry of pngManifest.images) {
+			const bytes = new Uint8Array(readFileSync(join(fixtureRoot, entry.file)))
+			const expected = decodeBase64(entry.samples)
+			expect(
+				new NativePNGDecoder(bytes, { strict: false, checksum: false }).decode().samples,
+			).toStrictEqual(expected)
+		}
+
+		const multiPNG = createNativeRasterDecoder(adaptive)
+		expect(multiPNG.format()).toBe('png')
+		expect(multiPNG.dimensions()).toStrictEqual({ width: 10, height: 7, format: 'png' })
+		expect(multiPNG.decode()).toStrictEqual(raster)
+
+		const jpeg = buildImageFixtureJPEG({ width: 8, height: 8, omitEOI: true })
+		const multiJPEG = new NativeRasterDecoder(jpeg, { jpeg: { complete: false } })
+		expect(multiJPEG.format()).toBe('jpeg')
+		expect(multiJPEG.decode().samples.length).toBe(192)
+
+		const gif = new NativeRasterDecoder(buildImageFixtureGIF(4, 4))
+		expect(gif.dimensions()).toStrictEqual({ width: 4, height: 4, format: 'gif' })
+		const gifError = captureImageFixtureError(() => gif.decode())
+		expect(isImageError(gifError) && gifError.code === 'UNSUPPORTED').toBe(true)
+	})
+
+	it('reads and writes image files with descriptor-pinned byte limits', () => {
+		const scratch = createScratch({ prefix: 'image-server-io-' })
+		try {
+			const file = join(scratch.path, 'sample.png')
+			const png = new NativePNGEncoder(buildImageFixtureRaster(4, 4)).encode()
+			writeImageFile(file, png)
+			expect(readImageFile(file)).toStrictEqual(png)
+
+			const limitError = captureImageFixtureError(() =>
+				readImageFile(file, { limits: { bytes: 8 } }),
+			)
+			expect(isImageError(limitError) && limitError.code === 'LIMIT').toBe(true)
+			const missingError = captureImageFixtureError(() =>
+				readImageFile(join(scratch.path, 'missing.png')),
+			)
+			expect(isImageError(missingError) && missingError.code === 'READ').toBe(true)
+			const dirError = captureImageFixtureError(() => readImageFile(scratch.path))
+			expect(isImageError(dirError) && dirError.code === 'READ').toBe(true)
+			const writeError = captureImageFixtureError(() =>
+				writeImageFile(join(scratch.path, 'missing-dir', 'out.png'), png),
+			)
+			expect(isImageError(writeError) && writeError.code === 'WRITE').toBe(true)
+		} finally {
+			scratch.destroy()
+		}
+	})
+})

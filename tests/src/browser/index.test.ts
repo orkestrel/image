@@ -1,0 +1,136 @@
+import {
+	decodeBrowserBitmap,
+	decodeBrowserImage,
+	drawRasterToCanvas,
+	encodeBrowserJPEG,
+	encodeBrowserPNG,
+	encodeBrowserWebP,
+	encodeCanvasJPEG,
+	encodeCanvasPNG,
+	encodeCanvasWebP,
+	imageDataToRaster,
+	isBrowserBitmapDecodeOptions,
+	isBrowserImageDecodeOptions,
+	isBrowserResizeOptions,
+	rasterToBitmap,
+	rasterToImageData,
+	readBitmapRaster,
+	readCanvasRaster,
+	resizeBrowserRaster,
+} from '@src/browser'
+import { detectImageFormat, ImageError, isImageError, PNGDecoder, PNGEncoder } from '@src/core'
+import { describe, expect, it } from 'vitest'
+import { buildImageFixtureRaster, captureImageFixtureError } from '../../setup.js'
+
+describe('src browser image surface', () => {
+	it('validates browser option guards and rejects extra own keys', () => {
+		const controller = new AbortController()
+		expect(
+			isBrowserBitmapDecodeOptions({
+				raw: true,
+				limits: { side: 1024 },
+				signal: controller.signal,
+			}),
+		).toBe(true)
+		expect(isBrowserBitmapDecodeOptions({ raw: true, extra: 1 })).toBe(false)
+		expect(isBrowserBitmapDecodeOptions({ background: [0, 0, 0] })).toBe(false)
+		expect(isBrowserImageDecodeOptions({ raw: false, background: [255, 255, 255] })).toBe(true)
+		expect(isBrowserImageDecodeOptions({ background: [255, 255, 255], extra: 1 })).toBe(false)
+		expect(isBrowserResizeOptions({ smooth: true, quality: 'high', limits: { side: 512 } })).toBe(
+			true,
+		)
+		expect(isBrowserResizeOptions({ smooth: true, extra: 1 })).toBe(false)
+	})
+
+	it('converts between Raster, ImageData, OffscreenCanvas, HTMLCanvasElement, and ImageBitmap', async () => {
+		const raster = buildImageFixtureRaster(6, 4)
+		const imageData = rasterToImageData(raster)
+		expect(imageData.width).toBe(6)
+		expect(imageData.height).toBe(4)
+		expect(imageDataToRaster(imageData)).toStrictEqual(raster)
+
+		// Straight-alpha compositing over background color.
+		const translucent = new ImageData(Uint8ClampedArray.of(200, 100, 0, 128), 1, 1)
+		const composited = imageDataToRaster(translucent, [0, 0, 200])
+		expect(composited.samples).toStrictEqual(Uint8Array.of(100, 50, 100))
+
+		const offscreen = drawRasterToCanvas(raster)
+		expect(readCanvasRaster(offscreen)).toStrictEqual(raster)
+		const sub = readCanvasRaster(offscreen, { x: 1, y: 1, width: 2, height: 2 })
+		expect(sub.width).toBe(2)
+		expect(sub.height).toBe(2)
+
+		const element = document.createElement('canvas')
+		expect(drawRasterToCanvas(raster, element)).toBe(element)
+		expect(readCanvasRaster(element)).toStrictEqual(raster)
+
+		const bitmap = await rasterToBitmap(raster)
+		try {
+			expect(readBitmapRaster(bitmap)).toStrictEqual(raster)
+		} finally {
+			bitmap.close()
+		}
+		expect(() => readBitmapRaster(bitmap)).toThrow(ImageError)
+	})
+
+	it('decodes and encodes PNG, JPEG, and WebP in Chromium and enforces limits and aborts', async () => {
+		const raster = buildImageFixtureRaster(8, 6)
+		const pngBytes = new PNGEncoder(raster).encode()
+
+		const bitmap = await decodeBrowserBitmap(pngBytes, { raw: true, limits: { side: 64 } })
+		expect(bitmap.width).toBe(8)
+		expect(bitmap.height).toBe(6)
+		bitmap.close()
+
+		const decodedFromBytes = await decodeBrowserImage(pngBytes, { raw: true })
+		expect(decodedFromBytes).toStrictEqual(raster)
+		const decodedFromBlob = await decodeBrowserImage(new Blob([pngBytes], { type: 'image/png' }), {
+			raw: true,
+		})
+		expect(decodedFromBlob).toStrictEqual(raster)
+
+		// Invalid source rejects with ImageError('ARGUMENT') rather than throwing raw TypeError.
+		await expect(Reflect.apply(decodeBrowserBitmap, undefined, [null])).rejects.toSatisfy(
+			(error: unknown) => isImageError(error) && error.code === 'ARGUMENT',
+		)
+
+		// Limit refusal closes bitmap cleanly and raises LIMIT.
+		await expect(decodeBrowserBitmap(pngBytes, { limits: { side: 4 } })).rejects.toSatisfy(
+			(error: unknown) => isImageError(error) && error.code === 'LIMIT',
+		)
+
+		const aborted = new AbortController()
+		aborted.abort('cancelled')
+		await expect(decodeBrowserImage(pngBytes, { signal: aborted.signal })).rejects.toSatisfy(
+			(error: unknown) => isImageError(error) && error.code === 'ABORT',
+		)
+
+		const canvas = drawRasterToCanvas(raster)
+		const pngBlob = await encodeCanvasPNG(canvas)
+		const jpegBlob = await encodeCanvasJPEG(canvas, 0.9)
+		const webpBlob = await encodeCanvasWebP(canvas, 0.85)
+		expect(pngBlob.type).toBe('image/png')
+		expect(jpegBlob.type).toBe('image/jpeg')
+		expect(webpBlob.type).toBe('image/webp')
+
+		const browserPNG = await encodeBrowserPNG(raster)
+		const browserJPEG = await encodeBrowserJPEG(raster, 0.9)
+		const browserWebP = await encodeBrowserWebP(raster, 0.85)
+		expect(detectImageFormat(browserPNG)).toBe('png')
+		expect(detectImageFormat(browserJPEG)).toBe('jpeg')
+		expect(detectImageFormat(browserWebP)).toBe('webp')
+		expect(new PNGDecoder(browserPNG).decode()).toStrictEqual(raster)
+	})
+
+	it('resizes rasters on OffscreenCanvas and enforces output limits', () => {
+		const raster = buildImageFixtureRaster(8, 8)
+		const resized = resizeBrowserRaster(raster, 4, 4, { smooth: true, quality: 'high' })
+		expect(resized.width).toBe(4)
+		expect(resized.height).toBe(4)
+		expect(resized.samples.length).toBe(48)
+		const limitError = captureImageFixtureError(() =>
+			resizeBrowserRaster(raster, 16, 16, { limits: { side: 8 } }),
+		)
+		expect(isImageError(limitError) && limitError.code === 'LIMIT').toBe(true)
+	})
+})
