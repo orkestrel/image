@@ -1,5 +1,7 @@
+import { deflateSync } from 'node:zlib'
 import { createDeflateEncoder, DeflateEncoder, InflateDecoder } from '@src/core'
 import { describe, expect, it } from 'vitest'
+import { buildImageFixtureRaster } from '../../setup.js'
 
 describe('DeflateEncoder', () => {
 	it('encodes stored blocks with BFINAL bit controlled by final parameter', () => {
@@ -20,5 +22,18 @@ describe('DeflateEncoder', () => {
 		const compressed = new DeflateEncoder(repeated).compress()
 		expect(compressed.length).toBeLessThan(200)
 		expect(new InflateDecoder(compressed).decompress()).toStrictEqual(repeated)
+	})
+
+	it('maintains sliding-window matches across 64 KiB block boundaries within zlib level 6 ratio', () => {
+		// Repeat a 16 KiB structured pattern across 128 KiB so cross-block LZ77 matches span 64 KiB.
+		const pattern = buildImageFixtureRaster(128, 42).samples
+		const payload = new Uint8Array(pattern.length * 8)
+		for (let copy = 0; copy < 8; copy += 1) {
+			payload.set(pattern, copy * pattern.length)
+		}
+		const ours = new DeflateEncoder(payload).compress()
+		const nativeZlib = deflateSync(payload, { level: 6 })
+		expect(new InflateDecoder(ours).decompress()).toStrictEqual(payload)
+		expect(ours.length).toBeLessThanOrEqual(Math.ceil(nativeZlib.length * 1.05))
 	})
 })

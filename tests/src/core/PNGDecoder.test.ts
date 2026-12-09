@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { decodeBase64 } from '@orkestrel/codec'
-import { createPNGDecoder, isImageError, PNGDecoder, PNGEncoder } from '@src/core'
+import { createPNGDecoder, isImageError, PNGDecoder, PNGEncoder, readPNGFile } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	buildImageFixtureCgBIPNG,
+	buildImageFixtureManyChunkPNG,
 	buildImageFixturePNG,
 	buildImageFixtureRaster,
 	captureImageFixtureError,
@@ -130,5 +131,40 @@ describe('PNGDecoder', () => {
 		const badLimits: Record<string, unknown> = { limits: { maxSide: 8 } }
 		const argError = captureImageFixtureError(() => new PNGDecoder(png, badLimits))
 		expect(isImageError(argError) && argError.code === 'ARGUMENT').toBe(true)
+	})
+
+	it('bounds strict PNG inflate to required scanlines and refuses zip bombs with FORMAT', () => {
+		const bombPNG = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 8,
+			color: 2,
+			scanlines: Uint8Array.of(0, 1, 2, 3),
+			trailingInflated: new Uint8Array(65_536),
+		})
+		const error = captureImageFixtureError(() => new PNGDecoder(bombPNG, { strict: true }).decode())
+		expect(isImageError(error) && error.code === 'FORMAT').toBe(true)
+		// Inflater must hit limit: need (4) rather than inflating all 65,540 bytes first.
+		expect(
+			isImageError(error) &&
+				isImageError(error.cause) &&
+				error.cause.code === 'LIMIT' &&
+				error.cause.context?.limit === 4,
+		).toBe(true)
+	})
+
+	it('scales readPNGFile linearly across thousands of ancillary chunks', () => {
+		const small = buildImageFixtureManyChunkPNG(500)
+		const large = buildImageFixtureManyChunkPNG(4000)
+		// Warm up JIT before measuring structural doubling ratio.
+		expect(readPNGFile(small, { checksum: false }).header.width).toBe(1)
+		const t0 = performance.now()
+		for (let i = 0; i < 5; i += 1) readPNGFile(small, { checksum: false })
+		const smallMs = Math.max(0.05, performance.now() - t0)
+		const t1 = performance.now()
+		for (let i = 0; i < 5; i += 1) readPNGFile(large, { checksum: false })
+		const largeMs = performance.now() - t1
+		// 8x chunks would take ~64x under O(C^2); O(C) stays well below 20x.
+		expect(largeMs / smallMs).toBeLessThan(20)
 	})
 })

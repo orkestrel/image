@@ -3,6 +3,7 @@ import type {
 	PNGChunk,
 	PNGDecoderInterface,
 	PNGDecoderOptions,
+	PNGFile,
 	PNGHeader,
 	Raster,
 } from './types.js'
@@ -17,8 +18,8 @@ import {
 	pickDefined,
 	resolveOptionFields,
 } from '@orkestrel/contract'
-import { PNG_ADAM7, PNG_CHANNELS, PNG_SAMPLE_LIMIT } from './constants.js'
-import { ImageError } from './errors.js'
+import { PNG_ADAM7, PNG_CHANNELS } from './constants.js'
+import { ImageError, isImageError } from './errors.js'
 import { readPNGFile, readPNGHeader, readPNGPixels, scanPNGChunks, unfilterPNG } from './helpers.js'
 import { InflateDecoder } from './InflateDecoder.js'
 
@@ -36,6 +37,7 @@ export class PNGDecoder implements PNGDecoderInterface {
 	readonly #checksum: boolean
 	readonly #strict: boolean
 	readonly #limits: ImageLimits | undefined
+	#file: PNGFile | undefined
 
 	/**
 	 * Creates one PNG decoder bound to a PNG byte sequence.
@@ -85,6 +87,7 @@ export class PNGDecoder implements PNGDecoderInterface {
 	 * @returns Parsed {@link PNGHeader}
 	 */
 	header(): PNGHeader {
+		if (this.#file !== undefined) return this.#file.header
 		return readPNGHeader(this.#bytes, this.#limits)
 	}
 
@@ -103,14 +106,7 @@ export class PNGDecoder implements PNGDecoderInterface {
 	 * @returns Decoded RGB24 raster
 	 */
 	decode(): Raster<ArrayBuffer> {
-		const file = readPNGFile(
-			this.#bytes,
-			pickDefined({
-				checksum: this.#checksum,
-				strict: this.#strict,
-				limits: this.#limits,
-			}),
-		)
+		const file = this.#readCachedFile()
 		const { width, height, depth, color, interlaced } = file.header
 		const channels = PNG_CHANNELS[color] ?? 1
 		const passes: ReadonlyArray<readonly number[]> = interlaced ? PNG_ADAM7 : [[0, 0, 1, 1]]
@@ -131,16 +127,7 @@ export class PNGDecoder implements PNGDecoderInterface {
 				{ code: 'LIMIT', context: { needed: need, limit: this.#limits.bytes } },
 			)
 		}
-		const inflateLimit = this.#limits?.bytes ?? Math.max(need + 1, PNG_SAMPLE_LIMIT)
-		const inflater = new InflateDecoder(file.stream, {
-			checksum: this.#checksum,
-			limit: inflateLimit,
-		})
-		const inflated = this.#strict
-			? inflater.decompress()
-			: file.wrapped
-				? inflater.prefix(need)
-				: inflater.rawPrefix(need)
+		const inflated = this.#inflateScanlines(file, need, width, height)
 		if (inflated.length < need || (this.#strict && inflated.length !== need)) {
 			throw new ImageError(
 				`PNG image data inflated to ${inflated.length} bytes; expected ${need} bytes for ${width}x${height}.`,
@@ -157,33 +144,64 @@ export class PNGDecoder implements PNGDecoderInterface {
 			const samples = readPNGPixels(unfiltered, layout.columns, layout.rows, layout.stride, file)
 			return { width, height, samples }
 		}
-		const passPixels = layouts.map((layout, pass) => {
-			if (layout.size === 0) return new Uint8Array(0)
+		const samples = new Uint8Array(width * height * 3)
+		for (let pass = 0; pass < layouts.length; pass += 1) {
+			const layout = layouts[pass]
+			if (layout === undefined || layout.size === 0) continue
 			const offset = (ends[pass] ?? 0) - layout.size
 			const unfiltered = unfilterPNG(inflated, offset, layout.rows, layout.stride, step)
-			return readPNGPixels(unfiltered, layout.columns, layout.rows, layout.stride, file)
-		})
-		const samples = new Uint8Array(width * height * 3)
-		for (let index = 0; index < samples.length; index += 1) {
-			const channel = index % 3
-			const pixel = (index - channel) / 3
-			const x = pixel % width
-			const y = (pixel - x) / width
-			const passIndex = layouts.findIndex(
-				(layout) =>
-					x >= layout.left &&
-					y >= layout.top &&
-					(x - layout.left) % layout.across === 0 &&
-					(y - layout.top) % layout.down === 0,
-			)
-			const layout = layouts[passIndex]
-			const pixels = passPixels[passIndex]
-			if (layout !== undefined && pixels !== undefined) {
-				const passX = (x - layout.left) / layout.across
-				const passY = (y - layout.top) / layout.down
-				samples[index] = pixels[(passY * layout.columns + passX) * 3 + channel] ?? 0
+			const pixels = readPNGPixels(unfiltered, layout.columns, layout.rows, layout.stride, file)
+			const { left, top, across, down, columns, rows } = layout
+			for (let passY = 0; passY < rows; passY += 1) {
+				const dstRowBase = (top + passY * down) * width
+				const srcRowBase = passY * columns
+				for (let passX = 0; passX < columns; passX += 1) {
+					const src = (srcRowBase + passX) * 3
+					const dst = (dstRowBase + left + passX * across) * 3
+					samples[dst] = pixels[src] ?? 0
+					samples[dst + 1] = pixels[src + 1] ?? 0
+					samples[dst + 2] = pixels[src + 2] ?? 0
+				}
 			}
 		}
 		return { width, height, samples }
+	}
+
+	#readCachedFile(): PNGFile {
+		if (this.#file !== undefined) return this.#file
+		const parsed = readPNGFile(
+			this.#bytes,
+			pickDefined({
+				checksum: this.#checksum,
+				strict: this.#strict,
+				limits: this.#limits,
+			}),
+		)
+		this.#file = parsed
+		return parsed
+	}
+
+	#inflateScanlines(
+		file: PNGFile,
+		need: number,
+		width: number,
+		height: number,
+	): Uint8Array<ArrayBuffer> {
+		if (!this.#strict) {
+			const inflater = new InflateDecoder(file.stream, { checksum: this.#checksum })
+			return file.wrapped ? inflater.prefix(need) : inflater.rawPrefix(need)
+		}
+		const inflater = new InflateDecoder(file.stream, { checksum: this.#checksum, limit: need })
+		try {
+			return inflater.decompress()
+		} catch (cause) {
+			if (isImageError(cause) && cause.code === 'LIMIT') {
+				throw new ImageError(
+					`PNG image data inflated past expected ${need} bytes for ${width}x${height}.`,
+					{ code: 'FORMAT', context: { needed: need }, cause },
+				)
+			}
+			throw cause
+		}
 	}
 }

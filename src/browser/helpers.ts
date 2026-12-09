@@ -6,7 +6,15 @@ import type {
 	BrowserResizeOptions,
 } from './types.js'
 import { isFiniteNumber, isSafeInteger, isUint8Array } from '@orkestrel/contract'
-import { checkRaster, ImageError, isImageRegion, isRGBColor } from '@src/core'
+import {
+	checkRaster,
+	detectImageFormat,
+	ImageError,
+	isImageError,
+	isImageRegion,
+	isRGBColor,
+	readImageDimensions,
+} from '@src/core'
 import {
 	isBrowserBitmapDecodeOptions,
 	isBrowserImageDecodeOptions,
@@ -26,9 +34,13 @@ import {
  */
 export function rasterToImageData(raster: Raster): ImageData {
 	checkRaster(raster)
+	if (typeof ImageData !== 'function') {
+		throw new ImageError('ImageData is unavailable in this runtime.', { code: 'UNSUPPORTED' })
+	}
 	const { width, height, samples } = raster
-	const rgba = new Uint8ClampedArray(width * height * 4)
-	for (let pixel = 0; pixel < width * height; pixel += 1) {
+	const pixels = width * height
+	const rgba = new Uint8ClampedArray(pixels * 4)
+	for (let pixel = 0; pixel < pixels; pixel += 1) {
 		const src = pixel * 3
 		const dst = pixel * 4
 		rgba[dst] = samples[src] ?? 0
@@ -65,9 +77,10 @@ export function imageDataToRaster(image: ImageData, background?: RGBColor): Rast
 		throw new ImageError('Background color must be a valid RGBColor triple.', { code: 'ARGUMENT' })
 	}
 	const { width, height, data } = image
-	const samples = new Uint8Array(width * height * 3)
+	const pixels = width * height
+	const samples = new Uint8Array(pixels * 3)
 	if (background === undefined) {
-		for (let pixel = 0; pixel < width * height; pixel += 1) {
+		for (let pixel = 0; pixel < pixels; pixel += 1) {
 			const src = pixel * 4
 			const dst = pixel * 3
 			samples[dst] = data[src] ?? 0
@@ -77,14 +90,24 @@ export function imageDataToRaster(image: ImageData, background?: RGBColor): Rast
 		return { width, height, samples }
 	}
 	const [bgR, bgG, bgB] = background
-	for (let pixel = 0; pixel < width * height; pixel += 1) {
+	for (let pixel = 0; pixel < pixels; pixel += 1) {
 		const src = pixel * 4
 		const dst = pixel * 3
 		const alpha = data[src + 3] ?? 255
-		const inverse = 255 - alpha
-		samples[dst] = Math.round(((data[src] ?? 0) * alpha + bgR * inverse) / 255)
-		samples[dst + 1] = Math.round(((data[src + 1] ?? 0) * alpha + bgG * inverse) / 255)
-		samples[dst + 2] = Math.round(((data[src + 2] ?? 0) * alpha + bgB * inverse) / 255)
+		if (alpha === 255) {
+			samples[dst] = data[src] ?? 0
+			samples[dst + 1] = data[src + 1] ?? 0
+			samples[dst + 2] = data[src + 2] ?? 0
+		} else if (alpha === 0) {
+			samples[dst] = bgR
+			samples[dst + 1] = bgG
+			samples[dst + 2] = bgB
+		} else {
+			const inverse = 255 - alpha
+			samples[dst] = (((data[src] ?? 0) * alpha + bgR * inverse + 127) / 255) | 0
+			samples[dst + 1] = (((data[src + 1] ?? 0) * alpha + bgG * inverse + 127) / 255) | 0
+			samples[dst + 2] = (((data[src + 2] ?? 0) * alpha + bgB * inverse + 127) / 255) | 0
+		}
 	}
 	return { width, height, samples }
 }
@@ -117,16 +140,27 @@ export function drawRasterToCanvas(
 	target?: BrowserCanvasTarget,
 ): BrowserCanvasTarget {
 	checkRaster(raster)
+	if (target === undefined && typeof OffscreenCanvas !== 'function') {
+		throw new ImageError('OffscreenCanvas is unavailable in this runtime.', { code: 'UNSUPPORTED' })
+	}
 	const canvas = target ?? new OffscreenCanvas(raster.width, raster.height)
 	canvas.width = raster.width
 	canvas.height = raster.height
-	const context = canvas.getContext('2d')
+	const context = canvas.getContext('2d', { willReadFrequently: true })
 	if (context === null) {
 		throw new ImageError('Failed to acquire a 2D rendering context for canvas drawing.', {
 			code: 'WRITE',
 		})
 	}
-	context.putImageData(rasterToImageData(raster), 0, 0)
+	try {
+		context.putImageData(rasterToImageData(raster), 0, 0)
+	} catch (cause) {
+		if (isImageError(cause)) throw cause
+		throw new ImageError('Failed to write pixel data to canvas context.', {
+			code: 'WRITE',
+			cause,
+		})
+	}
 	return canvas
 }
 
@@ -171,7 +205,7 @@ export function readCanvasRaster(
 			{ code: 'ARGUMENT', context: { x, y, width, height } },
 		)
 	}
-	const context = source.getContext('2d')
+	const context = source.getContext('2d', { willReadFrequently: true })
 	if (context === null) {
 		throw new ImageError('Failed to acquire a 2D rendering context for canvas readback.', {
 			code: 'READ',
@@ -180,6 +214,7 @@ export function readCanvasRaster(
 	try {
 		return imageDataToRaster(context.getImageData(x, y, width, height), background)
 	} catch (cause) {
+		if (isImageError(cause)) throw cause
 		throw new ImageError('Failed to read pixel data from canvas context.', {
 			code: 'READ',
 			context: { x, y, width, height },
@@ -207,8 +242,18 @@ export async function rasterToBitmap(raster: Raster, signal?: AbortSignal): Prom
 			cause: signal.reason,
 		})
 	}
+	if (typeof createImageBitmap !== 'function') {
+		throw new ImageError('createImageBitmap is unavailable in this runtime.', {
+			code: 'UNSUPPORTED',
+		})
+	}
 	const imageData = rasterToImageData(raster)
-	const bitmap = await createImageBitmap(imageData)
+	const bitmap = await createImageBitmap(imageData).catch((cause: unknown) => {
+		throw new ImageError('Browser failed to create an ImageBitmap from raster data.', {
+			code: 'WRITE',
+			cause,
+		})
+	})
 	if (signal?.aborted) {
 		bitmap.close()
 		throw new ImageError('Bitmap creation was aborted.', {
@@ -241,15 +286,30 @@ export function readBitmapRaster(bitmap: ImageBitmap, background?: RGBColor): Ra
 	if (background !== undefined && !isRGBColor(background)) {
 		throw new ImageError('Background color must be a valid RGBColor triple.', { code: 'ARGUMENT' })
 	}
-	const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-	const context = canvas.getContext('2d')
-	if (context === null) {
-		throw new ImageError('Failed to acquire a 2D OffscreenCanvas context for bitmap readback.', {
-			code: 'READ',
-		})
+	if (typeof OffscreenCanvas !== 'function') {
+		throw new ImageError('OffscreenCanvas is unavailable in this runtime.', { code: 'UNSUPPORTED' })
 	}
-	context.drawImage(bitmap, 0, 0)
-	return readCanvasRaster(canvas, undefined, background)
+	const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+	try {
+		const context = canvas.getContext('2d', { willReadFrequently: true })
+		if (context === null) {
+			throw new ImageError('Failed to acquire a 2D OffscreenCanvas context for bitmap readback.', {
+				code: 'READ',
+			})
+		}
+		try {
+			context.drawImage(bitmap, 0, 0)
+		} catch (cause) {
+			throw new ImageError('Failed to draw ImageBitmap onto OffscreenCanvas.', {
+				code: 'READ',
+				cause,
+			})
+		}
+		return readCanvasRaster(canvas, undefined, background)
+	} finally {
+		canvas.width = 0
+		canvas.height = 0
+	}
 }
 
 /**
@@ -285,6 +345,11 @@ export async function decodeBrowserBitmap(
 			code: 'ARGUMENT',
 		})
 	}
+	if (typeof createImageBitmap !== 'function') {
+		throw new ImageError('createImageBitmap is unavailable in this runtime.', {
+			code: 'UNSUPPORTED',
+		})
+	}
 	const limits = options?.limits
 	const sourceSize = source instanceof Blob ? source.size : source.length
 	if (limits?.bytes !== undefined && sourceSize > limits.bytes) {
@@ -293,7 +358,33 @@ export async function decodeBrowserBitmap(
 			{ code: 'LIMIT', context: { bytes: sourceSize, limit: limits.bytes } },
 		)
 	}
-	const blob = source instanceof Blob ? source : new Blob([Uint8Array.from(source)])
+	if (limits !== undefined) {
+		const headerBytes =
+			source instanceof Blob
+				? new Uint8Array(await source.slice(0, Math.min(source.size, 65_536)).arrayBuffer())
+				: source
+		if (signal?.aborted) {
+			throw new ImageError('Browser bitmap decoding was aborted.', {
+				code: 'ABORT',
+				cause: signal.reason,
+			})
+		}
+		if (detectImageFormat(headerBytes) !== undefined) {
+			try {
+				readImageDimensions(headerBytes, limits)
+			} catch (cause) {
+				if (isImageError(cause) && cause.code === 'LIMIT') throw cause
+			}
+		}
+	}
+	const blob =
+		source instanceof Blob
+			? source
+			: new Blob([
+					source.buffer instanceof ArrayBuffer
+						? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
+						: Uint8Array.from(source),
+				])
 	const bitmapOptions: ImageBitmapOptions | undefined = options?.raw
 		? { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }
 		: undefined
@@ -386,16 +477,25 @@ export async function encodeCanvasPNG(
 		})
 	}
 	const blob =
-		source instanceof OffscreenCanvas
-			? await source.convertToBlob({ type: 'image/png' })
+		'convertToBlob' in source
+			? await source.convertToBlob({ type: 'image/png' }).catch((cause: unknown) => {
+					throw new ImageError('OffscreenCanvas failed to encode PNG Blob.', {
+						code: 'WRITE',
+						cause,
+					})
+				})
 			: await new Promise<Blob>((resolve, reject) => {
-					source.toBlob((result) => {
-						if (result === null) {
-							reject(new ImageError('Canvas failed to encode PNG Blob.', { code: 'WRITE' }))
-						} else {
-							resolve(result)
-						}
-					}, 'image/png')
+					try {
+						source.toBlob((result) => {
+							if (result === null) {
+								reject(new ImageError('Canvas failed to encode PNG Blob.', { code: 'WRITE' }))
+							} else {
+								resolve(result)
+							}
+						}, 'image/png')
+					} catch (cause) {
+						reject(new ImageError('Canvas failed to encode PNG Blob.', { code: 'WRITE', cause }))
+					}
 				})
 	if (signal?.aborted) {
 		throw new ImageError('Canvas PNG encoding was aborted.', {
@@ -437,22 +537,33 @@ export async function encodeCanvasJPEG(
 		})
 	}
 	const blob =
-		source instanceof OffscreenCanvas
-			? await source.convertToBlob(
-					quality !== undefined ? { type: 'image/jpeg', quality } : { type: 'image/jpeg' },
-				)
-			: await new Promise<Blob>((resolve, reject) => {
-					source.toBlob(
-						(result) => {
-							if (result === null) {
-								reject(new ImageError('Canvas failed to encode JPEG Blob.', { code: 'WRITE' }))
-							} else {
-								resolve(result)
-							}
-						},
-						'image/jpeg',
-						quality,
+		'convertToBlob' in source
+			? await source
+					.convertToBlob(
+						quality !== undefined ? { type: 'image/jpeg', quality } : { type: 'image/jpeg' },
 					)
+					.catch((cause: unknown) => {
+						throw new ImageError('OffscreenCanvas failed to encode JPEG Blob.', {
+							code: 'WRITE',
+							cause,
+						})
+					})
+			: await new Promise<Blob>((resolve, reject) => {
+					try {
+						source.toBlob(
+							(result) => {
+								if (result === null) {
+									reject(new ImageError('Canvas failed to encode JPEG Blob.', { code: 'WRITE' }))
+								} else {
+									resolve(result)
+								}
+							},
+							'image/jpeg',
+							quality,
+						)
+					} catch (cause) {
+						reject(new ImageError('Canvas failed to encode JPEG Blob.', { code: 'WRITE', cause }))
+					}
 				})
 	if (signal?.aborted) {
 		throw new ImageError('Canvas JPEG encoding was aborted.', {
@@ -500,22 +611,33 @@ export async function encodeCanvasWebP(
 		})
 	}
 	const blob =
-		source instanceof OffscreenCanvas
-			? await source.convertToBlob(
-					quality !== undefined ? { type: 'image/webp', quality } : { type: 'image/webp' },
-				)
-			: await new Promise<Blob>((resolve, reject) => {
-					source.toBlob(
-						(result) => {
-							if (result === null) {
-								reject(new ImageError('Canvas failed to encode WebP Blob.', { code: 'WRITE' }))
-							} else {
-								resolve(result)
-							}
-						},
-						'image/webp',
-						quality,
+		'convertToBlob' in source
+			? await source
+					.convertToBlob(
+						quality !== undefined ? { type: 'image/webp', quality } : { type: 'image/webp' },
 					)
+					.catch((cause: unknown) => {
+						throw new ImageError('OffscreenCanvas failed to encode WebP Blob.', {
+							code: 'WRITE',
+							cause,
+						})
+					})
+			: await new Promise<Blob>((resolve, reject) => {
+					try {
+						source.toBlob(
+							(result) => {
+								if (result === null) {
+									reject(new ImageError('Canvas failed to encode WebP Blob.', { code: 'WRITE' }))
+								} else {
+									resolve(result)
+								}
+							},
+							'image/webp',
+							quality,
+						)
+					} catch (cause) {
+						reject(new ImageError('Canvas failed to encode WebP Blob.', { code: 'WRITE', cause }))
+					}
 				})
 	if (signal?.aborted) {
 		throw new ImageError('Canvas WebP encoding was aborted.', {
@@ -548,9 +670,27 @@ export async function encodeBrowserPNG(
 	raster: Raster,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
+	if (signal?.aborted) {
+		throw new ImageError('Browser PNG encoding was aborted.', {
+			code: 'ABORT',
+			cause: signal.reason,
+		})
+	}
 	const canvas = drawRasterToCanvas(raster)
-	const blob = await encodeCanvasPNG(canvas, signal)
-	return new Uint8Array(await blob.arrayBuffer())
+	try {
+		const blob = await encodeCanvasPNG(canvas, signal)
+		const buffer = await blob.arrayBuffer()
+		if (signal?.aborted) {
+			throw new ImageError('Browser PNG encoding was aborted.', {
+				code: 'ABORT',
+				cause: signal.reason,
+			})
+		}
+		return new Uint8Array(buffer)
+	} finally {
+		canvas.width = 0
+		canvas.height = 0
+	}
 }
 
 /**
@@ -571,9 +711,27 @@ export async function encodeBrowserJPEG(
 	quality?: number,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
+	if (signal?.aborted) {
+		throw new ImageError('Browser JPEG encoding was aborted.', {
+			code: 'ABORT',
+			cause: signal.reason,
+		})
+	}
 	const canvas = drawRasterToCanvas(raster)
-	const blob = await encodeCanvasJPEG(canvas, quality, signal)
-	return new Uint8Array(await blob.arrayBuffer())
+	try {
+		const blob = await encodeCanvasJPEG(canvas, quality, signal)
+		const buffer = await blob.arrayBuffer()
+		if (signal?.aborted) {
+			throw new ImageError('Browser JPEG encoding was aborted.', {
+				code: 'ABORT',
+				cause: signal.reason,
+			})
+		}
+		return new Uint8Array(buffer)
+	} finally {
+		canvas.width = 0
+		canvas.height = 0
+	}
 }
 
 /**
@@ -594,9 +752,27 @@ export async function encodeBrowserWebP(
 	quality?: number,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
+	if (signal?.aborted) {
+		throw new ImageError('Browser WebP encoding was aborted.', {
+			code: 'ABORT',
+			cause: signal.reason,
+		})
+	}
 	const canvas = drawRasterToCanvas(raster)
-	const blob = await encodeCanvasWebP(canvas, quality, signal)
-	return new Uint8Array(await blob.arrayBuffer())
+	try {
+		const blob = await encodeCanvasWebP(canvas, quality, signal)
+		const buffer = await blob.arrayBuffer()
+		if (signal?.aborted) {
+			throw new ImageError('Browser WebP encoding was aborted.', {
+				code: 'ABORT',
+				cause: signal.reason,
+			})
+		}
+		return new Uint8Array(buffer)
+	} finally {
+		canvas.width = 0
+		canvas.height = 0
+	}
 }
 
 /**
@@ -646,16 +822,33 @@ export function resizeBrowserRaster(
 			)
 		}
 	}
+	if (typeof OffscreenCanvas !== 'function') {
+		throw new ImageError('OffscreenCanvas is unavailable in this runtime.', { code: 'UNSUPPORTED' })
+	}
 	const sourceCanvas = drawRasterToCanvas(raster)
 	const targetCanvas = new OffscreenCanvas(width, height)
-	const context = targetCanvas.getContext('2d')
-	if (context === null) {
-		throw new ImageError('Failed to acquire a 2D OffscreenCanvas context for browser resizing.', {
-			code: 'WRITE',
-		})
+	try {
+		const context = targetCanvas.getContext('2d', { willReadFrequently: true })
+		if (context === null) {
+			throw new ImageError('Failed to acquire a 2D OffscreenCanvas context for browser resizing.', {
+				code: 'WRITE',
+			})
+		}
+		context.imageSmoothingEnabled = options?.smooth ?? true
+		context.imageSmoothingQuality = options?.quality ?? 'high'
+		try {
+			context.drawImage(sourceCanvas, 0, 0, width, height)
+		} catch (cause) {
+			throw new ImageError('Failed to draw raster onto OffscreenCanvas for resizing.', {
+				code: 'WRITE',
+				cause,
+			})
+		}
+		return readCanvasRaster(targetCanvas)
+	} finally {
+		sourceCanvas.width = 0
+		sourceCanvas.height = 0
+		targetCanvas.width = 0
+		targetCanvas.height = 0
 	}
-	context.imageSmoothingEnabled = options?.smooth ?? true
-	context.imageSmoothingQuality = options?.quality ?? 'high'
-	context.drawImage(sourceCanvas, 0, 0, width, height)
-	return readCanvasRaster(targetCanvas)
 }

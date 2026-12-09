@@ -8,7 +8,6 @@ import {
 	DEFLATE_FIXED_DISTANCE_LENGTHS,
 	DEFLATE_FIXED_LITERAL_LENGTHS,
 	DEFLATE_HASH_MULTIPLIER,
-	DEFLATE_HASH_SHIFT,
 	DEFLATE_LENGTH_CODES,
 	DEFLATE_MATCH_LIMIT,
 	DEFLATE_NICE_LENGTH,
@@ -28,6 +27,35 @@ import { computeAdler32 } from './helpers.js'
  * ```
  */
 export class DeflateEncoder implements DeflateEncoderInterface {
+	static readonly #fixedLitCodes: Uint32Array = DeflateEncoder.#buildCodeStatic(
+		DEFLATE_FIXED_LITERAL_LENGTHS,
+	)
+	static readonly #fixedDistCodes: Uint32Array = DeflateEncoder.#buildCodeStatic(
+		DEFLATE_FIXED_DISTANCE_LENGTHS,
+	)
+	static readonly #fixedLitLengths: Uint8Array = Uint8Array.from(DEFLATE_FIXED_LITERAL_LENGTHS)
+	static readonly #fixedDistLengths: Uint8Array = Uint8Array.from(DEFLATE_FIXED_DISTANCE_LENGTHS)
+	static readonly #codeOrder: Uint8Array = Uint8Array.from(DEFLATE_CODE_ORDER)
+	static readonly #lengthBase: Uint16Array = Uint16Array.from(
+		DEFLATE_LENGTH_CODES,
+		([base]) => base,
+	)
+	static readonly #lengthExtra: Uint8Array = Uint8Array.from(
+		DEFLATE_LENGTH_CODES,
+		([, extra]) => extra,
+	)
+	static readonly #distBase: Uint16Array = Uint16Array.from(
+		DEFLATE_DISTANCE_CODES,
+		([base]) => base,
+	)
+	static readonly #distExtra: Uint8Array = Uint8Array.from(
+		DEFLATE_DISTANCE_CODES,
+		([, extra]) => extra,
+	)
+	static readonly #lengthSym: Uint8Array = DeflateEncoder.#buildLengthSym()
+	static readonly #distSymLow: Uint8Array = DeflateEncoder.#buildDistSymLow()
+	static readonly #distSymHigh: Uint8Array = DeflateEncoder.#buildDistSymHigh()
+
 	readonly #bytes: Uint8Array
 
 	/**
@@ -64,32 +92,113 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 	 */
 	raw(): Uint8Array<ArrayBuffer> {
 		const bytes = this.#bytes
-		if (bytes.length === 0) return this.#encodeStored(bytes, true)
-		const fixedLitCodes = this.#buildCode(DEFLATE_FIXED_LITERAL_LENGTHS)
-		const fixedDistCodes = this.#buildCode(DEFLATE_FIXED_DISTANCE_LENGTHS)
-		const parts: Uint8Array[] = []
-		let carryBits = 0
-		let carryCount = 0
-		for (let chunkStart = 0; chunkStart < bytes.length; chunkStart += DEFLATE_BLOCK) {
-			const chunkEnd = Math.min(chunkStart + DEFLATE_BLOCK, bytes.length)
-			const chunk = bytes.subarray(chunkStart, chunkEnd)
-			const chunkLen = chunk.length
-			const isFinal = chunkEnd === bytes.length
-			const [byHash, byPos] = this.#buildIndex(chunk)
-			const tokens = new Uint32Array(chunkLen)
-			const litLog = new Uint16Array(chunkLen + 1)
-			const distLog = new Uint16Array(chunkLen)
+		const totalLen = bytes.length
+		if (totalLen === 0) return this.#encodeStored(bytes, true)
+
+		const blockSize = DEFLATE_BLOCK
+		const windowSize = DEFLATE_WINDOW
+		const winMask = windowSize - 1
+		const hashBits = 15
+		const hashShift = 32 - hashBits
+		const hashMult = DEFLATE_HASH_MULTIPLIER
+		const chainLimit = DEFLATE_CHAIN_LIMIT * 2
+		const niceLen = DEFLATE_NICE_LENGTH
+		const matchLimit = DEFLATE_MATCH_LIMIT
+		const tooFar = DEFLATE_TOO_FAR
+
+		const lengthSym = DeflateEncoder.#lengthSym
+		const lengthBase = DeflateEncoder.#lengthBase
+		const lengthExtra = DeflateEncoder.#lengthExtra
+		const distSymLow = DeflateEncoder.#distSymLow
+		const distSymHigh = DeflateEncoder.#distSymHigh
+		const distBase = DeflateEncoder.#distBase
+		const distExtra = DeflateEncoder.#distExtra
+		const fixedLitCodes = DeflateEncoder.#fixedLitCodes
+		const fixedDistCodes = DeflateEncoder.#fixedDistCodes
+		const fixedLitLengths = DeflateEncoder.#fixedLitLengths
+		const fixedDistLengths = DeflateEncoder.#fixedDistLengths
+		const codeOrder = DeflateEncoder.#codeOrder
+
+		const head = new Int32Array(1 << hashBits).fill(-1)
+		const prev = new Int32Array(windowSize).fill(-1)
+		const tokens = new Uint32Array(blockSize)
+		const litCounts = new Uint32Array(286)
+		const distCounts = new Uint32Array(30)
+		const clCounts = new Uint32Array(19)
+		const combinedLengths = new Uint8Array(286 + 30)
+		const rle = new Uint16Array(286 + 30)
+
+		const initialCap = Math.max(256, totalLen + Math.ceil(totalLen / blockSize) * 16 + 64)
+		let output: Uint8Array<ArrayBuffer> = new Uint8Array(initialCap)
+		let outPos = 0
+		let bitBuf = 0
+		let bitCount = 0
+
+		for (let chunkStart = 0; chunkStart < totalLen; chunkStart += blockSize) {
+			const chunkEnd = Math.min(chunkStart + blockSize, totalLen)
+			const chunkLen = chunkEnd - chunkStart
+			const isFinal = chunkEnd === totalLen
+			litCounts.fill(0)
+			distCounts.fill(0)
+
 			let tokenCount = 0
 			let distCount = 0
-			let opTotal = 1
-			let next = 0
 			let extraBits = 0
-			for (let pos = 0; pos < chunkLen; pos += 1) {
-				if (pos >= next) {
-					const [bestLen, bestDist] = this.#findMatch(chunk, pos, byHash, byPos)
-					if (bestLen >= 3) {
-						const [lenIndex, lenExtra, lenExtraVal] = this.#encodeLength(bestLen)
-						const [distIndex, distExtra, distExtraVal] = this.#encodeDistance(bestDist)
+			let nextPos = chunkStart
+
+			for (let pos = chunkStart; pos < chunkEnd; pos += 1) {
+				if (pos < nextPos) continue
+				if (pos + 2 < chunkEnd) {
+					const b0 = bytes[pos] ?? 0
+					const b1 = bytes[pos + 1] ?? 0
+					const b2 = bytes[pos + 2] ?? 0
+					const hash = Math.imul((b0 << 16) | (b1 << 8) | b2, hashMult) >>> hashShift
+					const firstCandidate = head[hash] ?? -1
+					prev[pos & winMask] = firstCandidate
+					head[hash] = pos
+
+					const maxLen = Math.min(matchLimit, chunkEnd - pos)
+					let bestLen = 0
+					let bestDist = 0
+					let candidate = firstCandidate
+					for (let step = 0; step < chainLimit && candidate >= 0; step += 1) {
+						const distance = pos - candidate
+						if (distance <= 0 || distance > windowSize) break
+						if (
+							(bestLen < 3 || bytes[candidate + bestLen] === bytes[pos + bestLen]) &&
+							bytes[candidate] === b0 &&
+							bytes[candidate + 1] === b1 &&
+							bytes[candidate + 2] === b2
+						) {
+							let matchLen = 3
+							for (
+								let check = 3;
+								check < maxLen && bytes[candidate + check] === bytes[pos + check];
+								check += 1
+							) {
+								matchLen = check + 1
+							}
+							if (matchLen > bestLen) {
+								bestLen = matchLen
+								bestDist = distance
+								if (bestLen >= niceLen || bestLen >= maxLen) break
+							}
+						}
+						const prevCandidate = prev[candidate & winMask] ?? -1
+						if (prevCandidate >= candidate) break
+						candidate = prevCandidate
+					}
+
+					if (bestLen >= 4 || (bestLen === 3 && bestDist <= tooFar)) {
+						const lenIndex = lengthSym[bestLen] ?? 0
+						const lenExtraBits = lengthExtra[lenIndex] ?? 0
+						const lenExtraVal = bestLen - (lengthBase[lenIndex] ?? 3)
+						const distIndex =
+							bestDist <= 512
+								? (distSymLow[bestDist - 1] ?? 0)
+								: (distSymHigh[(bestDist - 1) >>> 7] ?? 0)
+						const distExtraBits = distExtra[distIndex] ?? 0
+						const distExtraVal = bestDist - (distBase[distIndex] ?? 1)
 						tokens[tokenCount] =
 							(0x1000_0000 |
 								(lenIndex << 23) |
@@ -97,38 +206,46 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 								(distIndex << 13) |
 								distExtraVal) >>>
 							0
-						litLog[tokenCount] = 257 + lenIndex
-						distLog[distCount] = distIndex
+						litCounts[257 + lenIndex] = (litCounts[257 + lenIndex] ?? 0) + 1
+						distCounts[distIndex] = (distCounts[distIndex] ?? 0) + 1
 						tokenCount += 1
 						distCount += 1
-						opTotal += 2 + (lenExtra > 0 ? 1 : 0) + (distExtra > 0 ? 1 : 0)
-						next = pos + bestLen
-						extraBits += lenExtra + distExtra
-					} else {
-						const literal = chunk[pos] ?? 0
-						tokens[tokenCount] = literal
-						litLog[tokenCount] = literal
-						tokenCount += 1
-						opTotal += 1
-						next = pos + 1
+						extraBits += lenExtraBits + distExtraBits
+						const insertLimit = Math.min(pos + Math.min(bestLen, 16), chunkEnd - 2)
+						for (let insert = pos + 1; insert < insertLimit; insert += 1) {
+							const ih =
+								Math.imul(
+									((bytes[insert] ?? 0) << 16) |
+										((bytes[insert + 1] ?? 0) << 8) |
+										(bytes[insert + 2] ?? 0),
+									hashMult,
+								) >>> hashShift
+							prev[insert & winMask] = head[ih] ?? -1
+							head[ih] = insert
+						}
+						nextPos = pos + bestLen
+						continue
 					}
 				}
+				const literal = bytes[pos] ?? 0
+				tokens[tokenCount] = literal
+				litCounts[literal] = (litCounts[literal] ?? 0) + 1
+				tokenCount += 1
+				nextPos = pos + 1
 			}
-			litLog[tokenCount] = 256
-			const litCounts = this.#countSymbols(litLog, tokenCount + 1, 286)
-			const distCounts = this.#countSymbols(distLog, distCount, 30)
-			const storedPadding = (8 - ((carryCount + 3) & 7)) & 7
+
+			litCounts[256] = 1
+			const storedPadding = (8 - ((bitCount + 3) & 7)) & 7
 			const storedBits = 3 + storedPadding + 32 + chunkLen * 8
 			const fixedBits =
 				3 +
 				extraBits +
-				this.#computeBits(litCounts, DEFLATE_FIXED_LITERAL_LENGTHS) +
-				this.#computeBits(distCounts, DEFLATE_FIXED_DISTANCE_LENGTHS)
+				this.#computeBits(litCounts, fixedLitLengths) +
+				this.#computeBits(distCounts, fixedDistLengths)
 			const litLengths = this.#buildLengths(litCounts, 15)
 			const distLengths =
-				distCount > 0
-					? this.#buildLengths(distCounts, 15)
-					: Uint8Array.from({ length: 30 }, (_, index) => (index === 0 ? 1 : 0))
+				distCount > 0 ? this.#buildLengths(distCounts, 15) : this.#singleZeroLength(30)
+
 			let hlit = 257
 			for (let s = 285; s >= 257; s -= 1) {
 				if ((litLengths[s] ?? 0) > 0) {
@@ -143,20 +260,22 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 					break
 				}
 			}
-			const combinedLengths = new Uint8Array(hlit + hdist)
 			combinedLengths.set(litLengths.subarray(0, hlit), 0)
 			combinedLengths.set(distLengths.subarray(0, hdist), hlit)
-			const rle = this.#encodeLengths(combinedLengths)
-			const clLog = Uint16Array.from(rle, (entry) => entry & 0xff)
-			const clCounts = this.#countSymbols(clLog, clLog.length, 19)
-			const rleExtraBits = Array.from(clLog).reduce(
-				(sum, sym) => sum + (sym === 16 ? 2 : sym === 17 ? 3 : sym === 18 ? 7 : 0),
-				0,
-			)
+			const rleLen = this.#encodeLengthsInto(combinedLengths, hlit + hdist, rle)
+			clCounts.fill(0)
+			let rleExtraBits = 0
+			for (let index = 0; index < rleLen; index += 1) {
+				const sym = (rle[index] ?? 0) & 0xff
+				clCounts[sym] = (clCounts[sym] ?? 0) + 1
+				if (sym === 16) rleExtraBits += 2
+				else if (sym === 17) rleExtraBits += 3
+				else if (sym === 18) rleExtraBits += 7
+			}
 			const clLengths = this.#buildLengths(clCounts, 7)
 			let hclen = 4
-			for (let rank = DEFLATE_CODE_ORDER.length - 1; rank >= 4; rank -= 1) {
-				if ((clLengths[DEFLATE_CODE_ORDER[rank] ?? 0] ?? 0) > 0) {
+			for (let rank = 18; rank >= 4; rank -= 1) {
+				if ((clLengths[codeOrder[rank] ?? 0] ?? 0) > 0) {
 					hclen = rank + 1
 					break
 				}
@@ -170,101 +289,205 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 				this.#computeBits(clCounts, clLengths) +
 				this.#computeBits(litCounts, litLengths) +
 				this.#computeBits(distCounts, distLengths)
+
+			const worstBlockBytes =
+				storedBits <= fixedBits && storedBits <= dynamicBits
+					? chunkLen + 8
+					: Math.ceil((Math.min(fixedBits, dynamicBits) + 16) / 8) + 8
+			if (outPos + worstBlockBytes > output.length) {
+				const grown = new Uint8Array(Math.max(output.length * 2, outPos + worstBlockBytes))
+				grown.set(output.subarray(0, outPos))
+				output = grown
+			}
+
 			if (storedBits <= fixedBits && storedBits <= dynamicBits) {
-				const stored = this.#encodeStored(chunk, isFinal)
-				if (carryCount === 0) {
-					parts.push(stored)
-				} else {
-					const [headBytes, paddedBits, paddedCount] = this.#packBits(
-						[((stored[0] ?? 0) << 5) | 3],
-						1,
-						carryBits,
-						carryCount,
-					)
-					parts.push(
-						headBytes,
-						...(paddedCount > 0 ? [Uint8Array.of(paddedBits & 0xff)] : []),
-						stored.subarray(1),
-					)
+				bitBuf |= (isFinal ? 1 : 0) << bitCount
+				bitCount += 3
+				if (bitCount >= 8) {
+					output[outPos] = bitBuf & 0xff
+					outPos += 1
+					bitBuf >>>= 8
+					bitCount -= 8
 				}
-				carryBits = 0
-				carryCount = 0
+				if (bitCount > 0) {
+					output[outPos] = bitBuf & 0xff
+					outPos += 1
+					bitBuf = 0
+					bitCount = 0
+				}
+				output[outPos] = chunkLen & 0xff
+				output[outPos + 1] = (chunkLen >>> 8) & 0xff
+				output[outPos + 2] = ~chunkLen & 0xff
+				output[outPos + 3] = (~chunkLen >>> 8) & 0xff
+				output.set(bytes.subarray(chunkStart, chunkEnd), outPos + 4)
+				outPos += 4 + chunkLen
 			} else {
 				const useDynamic = dynamicBits < fixedBits
-				const activeLitCodes = useDynamic ? this.#buildCode(litLengths) : fixedLitCodes
-				const activeDistCodes = useDynamic ? this.#buildCode(distLengths) : fixedDistCodes
-				const clCodes = useDynamic ? this.#buildCode(clLengths) : new Uint32Array(0)
-				const headerOps = useDynamic
-					? [
-							(((isFinal ? 1 : 0) | 4) << 5) | 3,
-							((hlit - 257) << 5) | 5,
-							((hdist - 1) << 5) | 5,
-							((hclen - 4) << 5) | 4,
-							...Array.from(
-								{ length: hclen },
-								(_, rank) => ((clLengths[DEFLATE_CODE_ORDER[rank] ?? 0] ?? 0) << 5) | 3,
-							),
-							...Array.from(rle).flatMap((packed) => {
-								const sym = packed & 0xff
-								const codeEntry = clCodes[sym] ?? 0
-								const codeOp = ((codeEntry & 0xffff) << 5) | (codeEntry >>> 16)
-								if (sym < 16) return [codeOp]
-								const rleWidth = sym === 16 ? 2 : sym === 17 ? 3 : 7
-								return [codeOp, ((packed >>> 8) << 5) | rleWidth]
-							}),
-						]
-					: [(((isFinal ? 1 : 0) | 2) << 5) | 3]
-				const tokenOps = new Uint32Array(opTotal)
-				let tokenOpCount = 0
+				const activeLitCodes = useDynamic
+					? DeflateEncoder.#buildCodeStatic(litLengths)
+					: fixedLitCodes
+				const activeDistCodes = useDynamic
+					? DeflateEncoder.#buildCodeStatic(distLengths)
+					: fixedDistCodes
+				if (useDynamic) {
+					const clCodes = DeflateEncoder.#buildCodeStatic(clLengths)
+					bitBuf |= ((isFinal ? 1 : 0) | 4) << bitCount
+					bitCount += 3
+					bitBuf |= (hlit - 257) << bitCount
+					bitCount += 5
+					output[outPos] = bitBuf & 0xff
+					outPos += 1
+					bitBuf >>>= 8
+					bitCount -= 8
+					bitBuf |= (hdist - 1) << bitCount
+					bitCount += 5
+					bitBuf |= (hclen - 4) << bitCount
+					bitCount += 4
+					output[outPos] = bitBuf & 0xff
+					outPos += 1
+					bitBuf >>>= 8
+					bitCount -= 8
+					for (let rank = 0; rank < hclen; rank += 1) {
+						bitBuf |= (clLengths[codeOrder[rank] ?? 0] ?? 0) << bitCount
+						bitCount += 3
+						if (bitCount >= 8) {
+							output[outPos] = bitBuf & 0xff
+							outPos += 1
+							bitBuf >>>= 8
+							bitCount -= 8
+						}
+					}
+					for (let index = 0; index < rleLen; index += 1) {
+						const packed = rle[index] ?? 0
+						const sym = packed & 0xff
+						const codeEntry = clCodes[sym] ?? 0
+						bitBuf |= (codeEntry & 0xffff) << bitCount
+						bitCount += codeEntry >>> 16
+						if (bitCount >= 8) {
+							output[outPos] = bitBuf & 0xff
+							outPos += 1
+							bitBuf >>>= 8
+							bitCount -= 8
+						}
+						if (sym >= 16) {
+							const width = sym === 16 ? 2 : sym === 17 ? 3 : 7
+							bitBuf |= (packed >>> 8) << bitCount
+							bitCount += width
+							if (bitCount >= 8) {
+								output[outPos] = bitBuf & 0xff
+								outPos += 1
+								bitBuf >>>= 8
+								bitCount -= 8
+							}
+						}
+					}
+				} else {
+					bitBuf |= ((isFinal ? 1 : 0) | 2) << bitCount
+					bitCount += 3
+					if (bitCount >= 8) {
+						output[outPos] = bitBuf & 0xff
+						outPos += 1
+						bitBuf >>>= 8
+						bitCount -= 8
+					}
+				}
+
 				for (let tokenIndex = 0; tokenIndex < tokenCount; tokenIndex += 1) {
 					const token = tokens[tokenIndex] ?? 0
 					if ((token & 0x1000_0000) === 0) {
 						const entry = activeLitCodes[token] ?? 0
-						tokenOps[tokenOpCount] = ((entry & 0xffff) << 5) | (entry >>> 16)
-						tokenOpCount += 1
+						bitBuf |= (entry & 0xffff) << bitCount
+						bitCount += entry >>> 16
+						if (bitCount >= 16) {
+							output[outPos] = bitBuf & 0xff
+							output[outPos + 1] = (bitBuf >>> 8) & 0xff
+							outPos += 2
+							bitBuf >>>= 16
+							bitCount -= 16
+						}
 					} else {
 						const lenIndex = (token >>> 23) & 31
 						const lenExtraVal = (token >>> 18) & 31
 						const distIndex = (token >>> 13) & 31
 						const distExtraVal = token & 0x1fff
+
 						const litEntry = activeLitCodes[257 + lenIndex] ?? 0
-						tokenOps[tokenOpCount] = ((litEntry & 0xffff) << 5) | (litEntry >>> 16)
-						tokenOpCount += 1
-						const lenExtra = DEFLATE_LENGTH_CODES[lenIndex]?.[1] ?? 0
-						if (lenExtra > 0) {
-							tokenOps[tokenOpCount] = (lenExtraVal << 5) | lenExtra
-							tokenOpCount += 1
+						bitBuf |= (litEntry & 0xffff) << bitCount
+						bitCount += litEntry >>> 16
+						if (bitCount >= 16) {
+							output[outPos] = bitBuf & 0xff
+							output[outPos + 1] = (bitBuf >>> 8) & 0xff
+							outPos += 2
+							bitBuf >>>= 16
+							bitCount -= 16
+						}
+						const lenExtraBits = lengthExtra[lenIndex] ?? 0
+						if (lenExtraBits > 0) {
+							bitBuf |= lenExtraVal << bitCount
+							bitCount += lenExtraBits
+							if (bitCount >= 16) {
+								output[outPos] = bitBuf & 0xff
+								output[outPos + 1] = (bitBuf >>> 8) & 0xff
+								outPos += 2
+								bitBuf >>>= 16
+								bitCount -= 16
+							}
 						}
 						const distEntry = activeDistCodes[distIndex] ?? 0
-						tokenOps[tokenOpCount] = ((distEntry & 0xffff) << 5) | (distEntry >>> 16)
-						tokenOpCount += 1
-						const distExtra = DEFLATE_DISTANCE_CODES[distIndex]?.[1] ?? 0
-						if (distExtra > 0) {
-							tokenOps[tokenOpCount] = (distExtraVal << 5) | distExtra
-							tokenOpCount += 1
+						bitBuf |= (distEntry & 0xffff) << bitCount
+						bitCount += distEntry >>> 16
+						if (bitCount >= 16) {
+							output[outPos] = bitBuf & 0xff
+							output[outPos + 1] = (bitBuf >>> 8) & 0xff
+							outPos += 2
+							bitBuf >>>= 16
+							bitCount -= 16
+						}
+						const distExtraBits = distExtra[distIndex] ?? 0
+						if (distExtraBits > 0) {
+							bitBuf |= distExtraVal << bitCount
+							bitCount += distExtraBits
+							if (bitCount >= 16) {
+								output[outPos] = bitBuf & 0xff
+								output[outPos + 1] = (bitBuf >>> 8) & 0xff
+								outPos += 2
+								bitBuf >>>= 16
+								bitCount -= 16
+							}
 						}
 					}
 				}
 				const eobEntry = activeLitCodes[256] ?? 0
-				tokenOps[tokenOpCount] = ((eobEntry & 0xffff) << 5) | (eobEntry >>> 16)
-				const [headBytes, midBits, midCount] = this.#packBits(
-					headerOps,
-					headerOps.length,
-					carryBits,
-					carryCount,
-				)
-				const [bodyBytes, nextCarryBits, nextCarryCount] = this.#packBits(
-					tokenOps,
-					tokenOpCount + 1,
-					midBits,
-					midCount,
-				)
-				parts.push(headBytes, bodyBytes)
-				carryBits = nextCarryBits
-				carryCount = nextCarryCount
+				bitBuf |= (eobEntry & 0xffff) << bitCount
+				bitCount += eobEntry >>> 16
+				if (bitCount >= 16) {
+					output[outPos] = bitBuf & 0xff
+					output[outPos + 1] = (bitBuf >>> 8) & 0xff
+					outPos += 2
+					bitBuf >>>= 16
+					bitCount -= 16
+				}
+				if (bitCount >= 8) {
+					output[outPos] = bitBuf & 0xff
+					outPos += 1
+					bitBuf >>>= 8
+					bitCount -= 8
+				}
+			}
+			if (isFinal && bitCount > 0) {
+				if (outPos >= output.length) {
+					const grown = new Uint8Array(outPos + 1)
+					grown.set(output.subarray(0, outPos))
+					output = grown
+				}
+				output[outPos] = bitBuf & 0xff
+				outPos += 1
+				bitBuf = 0
+				bitCount = 0
 			}
 		}
-		return this.#joinParts(carryCount > 0 ? [...parts, Uint8Array.of(carryBits & 0xff)] : parts)
+
+		return outPos === output.length ? output : output.slice(0, outPos)
 	}
 
 	/**
@@ -277,14 +500,97 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		return this.#encodeStored(this.#bytes, final)
 	}
 
+	static #reverseCodeStatic(code: number, bits: number): number {
+		const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
+		const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
+		const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
+		return (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
+	}
+
+	static #buildCodeStatic(lengths: ArrayLike<number>): Uint32Array {
+		const len = lengths.length
+		const counts = new Uint16Array(16)
+		for (let symbol = 0; symbol < len; symbol += 1) {
+			const bits = lengths[symbol] ?? 0
+			if (bits > 0 && bits < 16) counts[bits] = (counts[bits] ?? 0) + 1
+		}
+		const nextCode = new Uint32Array(16)
+		for (let bits = 2; bits < 16; bits += 1) {
+			nextCode[bits] = ((nextCode[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
+		}
+		const table = new Uint32Array(len)
+		for (let symbol = 0; symbol < len; symbol += 1) {
+			const bits = lengths[symbol] ?? 0
+			if (bits > 0) {
+				const code = nextCode[bits] ?? 0
+				nextCode[bits] = code + 1
+				table[symbol] = ((bits << 16) | DeflateEncoder.#reverseCodeStatic(code, bits)) >>> 0
+			}
+		}
+		return table
+	}
+
+	static #buildLengthSym(): Uint8Array {
+		const map = new Uint8Array(259)
+		for (let idx = 0; idx < DEFLATE_LENGTH_CODES.length; idx += 1) {
+			const entry = DEFLATE_LENGTH_CODES[idx]
+			if (entry === undefined) continue
+			const [base, extra] = entry
+			const span = 1 << extra
+			for (let offset = 0; offset < span && base + offset <= 258; offset += 1) {
+				map[base + offset] = idx
+			}
+		}
+		map[258] = 28
+		return map
+	}
+
+	static #buildDistSymLow(): Uint8Array {
+		const map = new Uint8Array(512)
+		for (let dist = 1; dist <= 512; dist += 1) {
+			let code = DEFLATE_DISTANCE_CODES.length - 1
+			for (let idx = 1; idx < DEFLATE_DISTANCE_CODES.length; idx += 1) {
+				if ((DEFLATE_DISTANCE_CODES[idx]?.[0] ?? 0) > dist) {
+					code = idx - 1
+					break
+				}
+			}
+			map[dist - 1] = code
+		}
+		return map
+	}
+
+	static #buildDistSymHigh(): Uint8Array {
+		const map = new Uint8Array(256)
+		for (let bucket = 0; bucket < 256; bucket += 1) {
+			const dist = (bucket << 7) + 1
+			let code = DEFLATE_DISTANCE_CODES.length - 1
+			for (let idx = 1; idx < DEFLATE_DISTANCE_CODES.length; idx += 1) {
+				if ((DEFLATE_DISTANCE_CODES[idx]?.[0] ?? 0) > dist) {
+					code = idx - 1
+					break
+				}
+			}
+			map[bucket] = code
+		}
+		return map
+	}
+
+	#singleZeroLength(length: number): Uint8Array {
+		const out = new Uint8Array(length)
+		out[0] = 1
+		return out
+	}
+
 	#encodeStored(bytes: Uint8Array, final: boolean): Uint8Array<ArrayBuffer> {
 		if (bytes.length === 0) return Uint8Array.of(final ? 1 : 0, 0, 0, 0xff, 0xff)
-		const blocks = Math.ceil(bytes.length / DEFLATE_BLOCK)
+		const blockSize = DEFLATE_BLOCK
+		const blocks = Math.ceil(bytes.length / blockSize)
 		const output = new Uint8Array(bytes.length + blocks * 5)
 		let offset = 0
 		for (let block = 0; block < blocks; block += 1) {
-			const start = block * DEFLATE_BLOCK
-			const length = Math.min(DEFLATE_BLOCK, bytes.length - start)
+			const start = block * blockSize
+			const length = Math.min(blockSize, bytes.length - start)
 			const isLast = final && block === blocks - 1
 			output[offset] = isLast ? 1 : 0
 			output[offset + 1] = length & 0xff
@@ -295,32 +601,6 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 			offset += 5 + length
 		}
 		return output
-	}
-
-	#reverseCode(code: number, bits: number): number {
-		const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
-		const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
-		const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
-		return (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
-	}
-
-	#countSymbols(symbols: ArrayLike<number>, count: number, alphabet: number): Uint32Array {
-		const raw = new Uint16Array(count)
-		for (let index = 0; index < count; index += 1) {
-			raw[index] = symbols[index] ?? 0
-		}
-		const sorted = raw.toSorted()
-		const counts = new Uint32Array(alphabet)
-		let start = 0
-		for (let symbol = 0; symbol < alphabet; symbol += 1) {
-			let run = 0
-			for (let scan = start; scan < count && (sorted[scan] ?? 0) === symbol; scan += 1) {
-				run += 1
-			}
-			counts[symbol] = run
-			start += run
-		}
-		return counts
 	}
 
 	#mergeLevel(
@@ -352,74 +632,54 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		>,
 		depth: number,
 		indices: readonly number[],
-	): readonly number[] {
+		lengths: Uint8Array,
+	): void {
 		const row = levels[depth] ?? []
-		const leafSymbols = indices.flatMap((index) => {
-			const symbol = row[index]?.[1] ?? -1
-			return symbol >= 0 ? [symbol] : []
-		})
-		if (depth <= 0) return leafSymbols
-		const childIndices = indices.flatMap((index) => {
-			const entry = row[index]
-			return entry !== undefined && entry[1] < 0 ? [entry[2], entry[3]] : []
-		})
-		if (childIndices.length === 0) return leafSymbols
-		return [...leafSymbols, ...this.#expandLevel(levels, depth - 1, childIndices)]
+		const children: number[] = []
+		for (let i = 0; i < indices.length; i += 1) {
+			const entry = row[indices[i] ?? 0]
+			if (entry === undefined) continue
+			if (entry[1] >= 0) {
+				lengths[entry[1]] = (lengths[entry[1]] ?? 0) + 1
+			} else if (depth > 0) {
+				children.push(entry[2], entry[3])
+			}
+		}
+		if (depth > 0 && children.length > 0) {
+			this.#expandLevel(levels, depth - 1, children, lengths)
+		}
 	}
 
 	#buildLengths(counts: ArrayLike<number>, limit: number): Uint8Array {
-		const leafOrder = Array.from({ length: counts.length }, (_, symbol) => symbol)
-			.filter((symbol) => (counts[symbol] ?? 0) > 0)
-			.toSorted((left, right) => (counts[left] ?? 0) - (counts[right] ?? 0) || left - right)
-		if (leafOrder.length === 0) return new Uint8Array(counts.length)
-		if (leafOrder.length === 1) {
-			const single = leafOrder[0] ?? 0
-			return Uint8Array.from({ length: counts.length }, (_, symbol) => (symbol === single ? 1 : 0))
+		const len = counts.length
+		const leafOrder: number[] = []
+		for (let symbol = 0; symbol < len; symbol += 1) {
+			if ((counts[symbol] ?? 0) > 0) leafOrder.push(symbol)
 		}
+		if (leafOrder.length === 0) return new Uint8Array(len)
+		if (leafOrder.length === 1) {
+			const out = new Uint8Array(len)
+			out[leafOrder[0] ?? 0] = 1
+			return out
+		}
+		leafOrder.sort((left, right) => (counts[left] ?? 0) - (counts[right] ?? 0) || left - right)
 		const leaves = leafOrder.map((symbol) => [counts[symbol] ?? 0, symbol, -1, -1] as const)
 		const levels = this.#mergeLevel(leaves, [leaves], limit - 1)
 		const selected = Array.from({ length: 2 * leafOrder.length - 2 }, (_, index) => index)
-		const expanded = this.#expandLevel(levels, levels.length - 1, selected)
-		return Uint8Array.from(this.#countSymbols(expanded, expanded.length, counts.length))
+		const out = new Uint8Array(len)
+		this.#expandLevel(levels, levels.length - 1, selected, out)
+		return out
 	}
 
-	#buildCode(lengths: ArrayLike<number>): Uint32Array {
-		const sizes = Array.from(lengths)
-		const counts = Array.from({ length: 16 }, (_, bits) =>
-			bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
-		)
-		const firsts = new Uint32Array(16)
-		const offsets = new Uint32Array(16)
-		for (let bits = 2; bits < 16; bits += 1) {
-			firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
-			offsets[bits] = (offsets[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)
-		}
-		const order = sizes
-			.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
-			.toSorted((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
-		const ranks = new Map(order.map((symbol, rank) => [symbol, rank] as const))
-		return Uint32Array.from(sizes, (bits, symbol) => {
-			if (bits <= 0) return 0
-			const rank = ranks.get(symbol) ?? 0
-			const code = (firsts[bits] ?? 0) + rank - (offsets[bits] ?? 0)
-			return ((bits << 16) | this.#reverseCode(code, bits)) >>> 0
-		})
-	}
-
-	#encodeLengths(lengths: ArrayLike<number>): Uint16Array {
-		const encoded = new Uint16Array(lengths.length)
+	#encodeLengthsInto(lengths: Uint8Array, length: number, encoded: Uint16Array): number {
 		let count = 0
 		let next = 0
 		let previous = -1
-		for (let index = 0; index < lengths.length; index += 1) {
+		for (let index = 0; index < length; index += 1) {
 			if (index >= next) {
 				const value = lengths[index] ?? 0
 				let run = 1
-				for (
-					let scan = index + 1;
-					scan < lengths.length && (lengths[scan] ?? 0) === value;
-					scan += 1
-				) {
+				for (let scan = index + 1; scan < length && (lengths[scan] ?? 0) === value; scan += 1) {
 					run += 1
 				}
 				if (value === 0) {
@@ -451,98 +711,7 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 				}
 			}
 		}
-		return encoded.slice(0, count)
-	}
-
-	#encodeLength(length: number): readonly [index: number, extraBits: number, extraValue: number] {
-		let index = DEFLATE_LENGTH_CODES.length - 1
-		for (let entry = 1; entry < DEFLATE_LENGTH_CODES.length; entry += 1) {
-			if ((DEFLATE_LENGTH_CODES[entry]?.[0] ?? 0) > length) {
-				index = entry - 1
-				break
-			}
-		}
-		const code = DEFLATE_LENGTH_CODES[index]
-		return [index, code?.[1] ?? 0, length - (code?.[0] ?? 3)]
-	}
-
-	#encodeDistance(
-		distance: number,
-	): readonly [index: number, extraBits: number, extraValue: number] {
-		let index = DEFLATE_DISTANCE_CODES.length - 1
-		for (let entry = 1; entry < DEFLATE_DISTANCE_CODES.length; entry += 1) {
-			if ((DEFLATE_DISTANCE_CODES[entry]?.[0] ?? 0) > distance) {
-				index = entry - 1
-				break
-			}
-		}
-		const code = DEFLATE_DISTANCE_CODES[index]
-		return [index, code?.[1] ?? 0, distance - (code?.[0] ?? 1)]
-	}
-
-	#buildIndex(chunk: Uint8Array): readonly [byHash: Uint32Array, byPos: Uint32Array] {
-		const count = Math.max(0, chunk.length - 2)
-		const raw = new Uint32Array(count)
-		for (let index = 0; index < count; index += 1) {
-			const triplet =
-				((chunk[index] ?? 0) << 16) | ((chunk[index + 1] ?? 0) << 8) | (chunk[index + 2] ?? 0)
-			const hash = Math.imul(triplet, DEFLATE_HASH_MULTIPLIER) >>> DEFLATE_HASH_SHIFT
-			raw[index] = ((hash << 16) | index) >>> 0
-		}
-		const byHash = raw.toSorted()
-		const pairs = new Uint32Array(count)
-		for (let slot = 0; slot < count; slot += 1) {
-			pairs[slot] = ((((byHash[slot] ?? 0) & 0xffff) << 16) | slot) >>> 0
-		}
-		return [byHash, pairs.toSorted()]
-	}
-
-	#findMatch(
-		chunk: Uint8Array,
-		pos: number,
-		byHash: Uint32Array,
-		byPos: Uint32Array,
-	): readonly [length: number, distance: number] {
-		if (pos + 2 >= chunk.length) return [0, 0]
-		const slot = (byPos[pos] ?? 0) & 0xffff
-		const hash = (byHash[slot] ?? 0) >>> 16
-		const limit = Math.min(DEFLATE_CHAIN_LIMIT, slot)
-		const maxLen = Math.min(DEFLATE_MATCH_LIMIT, chunk.length - pos)
-		const b0 = chunk[pos] ?? 0
-		const b1 = chunk[pos + 1] ?? 0
-		const b2 = chunk[pos + 2] ?? 0
-		let bestLen = 0
-		let bestDist = 0
-		for (let step = 1; step <= limit; step += 1) {
-			const entry = byHash[slot - step] ?? 0
-			if (entry >>> 16 !== hash) break
-			const candidate = entry & 0xffff
-			const distance = pos - candidate
-			if (distance <= 0 || distance > DEFLATE_WINDOW) break
-			if (
-				(bestLen < 3 || chunk[candidate + bestLen] === chunk[pos + bestLen]) &&
-				chunk[candidate] === b0 &&
-				chunk[candidate + 1] === b1 &&
-				chunk[candidate + 2] === b2
-			) {
-				let matchLen = 3
-				for (
-					let check = 3;
-					check < maxLen && chunk[candidate + check] === chunk[pos + check];
-					check += 1
-				) {
-					matchLen = check + 1
-				}
-				if (matchLen > bestLen) {
-					bestLen = matchLen
-					bestDist = distance
-					if (bestLen >= DEFLATE_NICE_LENGTH || bestLen >= maxLen) break
-				}
-			}
-		}
-		return bestLen >= 4 || (bestLen === 3 && bestDist <= DEFLATE_TOO_FAR)
-			? [bestLen, bestDist]
-			: [0, 0]
+		return count
 	}
 
 	#computeBits(counts: ArrayLike<number>, lengths: ArrayLike<number>): number {
@@ -553,52 +722,5 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 			if (count > 0) total += count * (lengths[index] ?? 0)
 		}
 		return total
-	}
-
-	#packBits(
-		entries: ArrayLike<number>,
-		count: number,
-		carryBits: number,
-		carryCount: number,
-	): readonly [bytes: Uint8Array<ArrayBuffer>, carryBits: number, carryCount: number] {
-		const safeCarryCount = Math.max(0, Math.min(7, carryCount))
-		const output = new Uint8Array(Math.ceil((safeCarryCount + count * 16) / 8) + 1)
-		let bytePos = 0
-		let bitBuf = safeCarryCount === 0 ? 0 : carryBits & ((1 << safeCarryCount) - 1)
-		let bitCount = safeCarryCount
-		for (let index = 0; index < count; index += 1) {
-			const entry = entries[index] ?? 0
-			const width = Math.min(16, entry & 31)
-			const mask = width === 0 ? 0 : (1 << width) - 1
-			bitBuf |= ((entry >>> 5) & mask) << bitCount
-			bitCount += width
-			if (bitCount >= 8) {
-				output[bytePos] = bitBuf & 0xff
-				bytePos += 1
-				bitBuf >>>= 8
-				bitCount -= 8
-			}
-			if (bitCount >= 8) {
-				output[bytePos] = bitBuf & 0xff
-				bytePos += 1
-				bitBuf >>>= 8
-				bitCount -= 8
-			}
-		}
-		return [output.slice(0, bytePos), bitBuf, bitCount]
-	}
-
-	#joinParts(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
-		const total = parts.reduce((sum, part) => sum + part.length, 0)
-		const output = new Uint8Array(total)
-		let offset = 0
-		for (let index = 0; index < parts.length; index += 1) {
-			const part = parts[index]
-			if (part !== undefined) {
-				output.set(part, offset)
-				offset += part.length
-			}
-		}
-		return output
 	}
 }

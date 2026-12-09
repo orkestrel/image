@@ -2,7 +2,7 @@ import type { PNGChunk } from '@src/core'
 import type { ImageFileReadOptions, NativeDeflateOptions, NativeInflateOptions } from './types.js'
 import { closeSync, fstatSync, openSync, readSync, writeFileSync } from 'node:fs'
 import { crc32, deflateRawSync, deflateSync, inflateRawSync, inflateSync } from 'node:zlib'
-import { isCodedError, isString, isUint8Array } from '@orkestrel/contract'
+import { isCodedError, isSafeInteger, isString, isUint8Array } from '@orkestrel/contract'
 import { ImageError, isImageError, matchesPNG } from '@src/core'
 import {
 	isImageFileReadOptions,
@@ -23,6 +23,9 @@ import {
  * ```
  */
 export function computeNativeCRC32(bytes: Uint8Array, seed = 0): number {
+	if (!isUint8Array(bytes)) {
+		throw new ImageError('computeNativeCRC32 requires a Uint8Array input.', { code: 'ARGUMENT' })
+	}
 	return crc32(bytes, seed >>> 0) >>> 0
 }
 
@@ -142,13 +145,20 @@ export function deflateNative(
 			code: 'ARGUMENT',
 		})
 	}
-	const buffer = deflateSync(
-		bytes,
-		options?.level !== undefined ? { level: options.level } : undefined,
-	)
-	const output = new Uint8Array(buffer.length)
-	output.set(buffer)
-	return output
+	try {
+		const buffer = deflateSync(
+			bytes,
+			options?.level !== undefined ? { level: options.level } : undefined,
+		)
+		const output = new Uint8Array(buffer.length)
+		output.set(buffer)
+		return output
+	} catch (cause) {
+		throw new ImageError('Native zlib deflate failed.', {
+			code: 'WRITE',
+			cause,
+		})
+	}
 }
 
 /**
@@ -175,13 +185,20 @@ export function deflateNativeRaw(
 			code: 'ARGUMENT',
 		})
 	}
-	const buffer = deflateRawSync(
-		bytes,
-		options?.level !== undefined ? { level: options.level } : undefined,
-	)
-	const output = new Uint8Array(buffer.length)
-	output.set(buffer)
-	return output
+	try {
+		const buffer = deflateRawSync(
+			bytes,
+			options?.level !== undefined ? { level: options.level } : undefined,
+		)
+		const output = new Uint8Array(buffer.length)
+		output.set(buffer)
+		return output
+	} catch (cause) {
+		throw new ImageError('Native raw deflate failed.', {
+			code: 'WRITE',
+			cause,
+		})
+	}
 }
 
 /**
@@ -300,6 +317,51 @@ export function scanNativePNGChunks(bytes: Uint8Array): readonly PNGChunk[] {
 }
 
 /**
+ * Reads up to `size` bytes from an open file descriptor into `output` across short reads until filled or EOF.
+ *
+ * @param descriptor - Open Node file descriptor
+ * @param output - Destination byte buffer
+ * @param size - Total expected byte count
+ * @param chunkLimit - Optional per-call read cap for bounded incremental reads
+ * @returns Total bytes read before filling `size` or hitting EOF
+ *
+ * @example
+ * ```ts
+ * const bytesRead = readDescriptorFull(descriptor, output, output.length)
+ * ```
+ */
+export function readDescriptorFull(
+	descriptor: number,
+	output: Uint8Array,
+	size: number,
+	chunkLimit?: number,
+): number {
+	if (
+		!isSafeInteger(descriptor) ||
+		descriptor < 0 ||
+		!isUint8Array(output) ||
+		!isSafeInteger(size) ||
+		size < 0 ||
+		size > output.length ||
+		(chunkLimit !== undefined && (!isSafeInteger(chunkLimit) || chunkLimit <= 0))
+	) {
+		throw new ImageError('readDescriptorFull requires valid descriptor, output buffer, and size.', {
+			code: 'ARGUMENT',
+			context: { descriptor, size, length: output.length },
+		})
+	}
+	const stepCap = chunkLimit ?? size
+	let offset = 0
+	for (let step = 0; step < size && offset < size; step += 1) {
+		const request = Math.min(size - offset, stepCap)
+		const read = readSync(descriptor, output, offset, request, offset)
+		if (read <= 0) break
+		offset += read
+	}
+	return offset
+}
+
+/**
  * Reads an image file from disk using a descriptor-pinned size check before allocating the byte buffer.
  *
  * @param path - Host filesystem path to read
@@ -343,13 +405,19 @@ export function readImageFile(
 				)
 			}
 			const output = new Uint8Array(size)
-			const bytesRead = size === 0 ? 0 : readSync(descriptor, output, 0, size, 0)
+			const bytesRead = size === 0 ? 0 : readDescriptorFull(descriptor, output, size)
+			if (bytesRead !== size) {
+				throw new ImageError(`Image file "${path}" ended early at ${bytesRead} of ${size} bytes.`, {
+					code: 'FORMAT',
+					context: { path, size, bytesRead },
+				})
+			}
 			const probe = readSync(descriptor, new Uint8Array(1), 0, 1, size)
-			if (bytesRead !== size || probe !== 0) {
-				throw new ImageError(
-					`Image file "${path}" read was incomplete or grew concurrently during read.`,
-					{ code: 'READ', context: { path, size, bytesRead, extra: probe } },
-				)
+			if (probe !== 0) {
+				throw new ImageError(`Image file "${path}" grew concurrently during read.`, {
+					code: 'READ',
+					context: { path, size, bytesRead, extra: probe },
+				})
 			}
 			return output
 		} finally {

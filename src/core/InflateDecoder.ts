@@ -32,6 +32,28 @@ import { computeAdler32 } from './helpers.js'
  * ```
  */
 export class InflateDecoder implements InflateDecoderInterface {
+	static readonly #fixedLiterals: readonly [primary: Int32Array, secondary: Int32Array] =
+		InflateDecoder.#buildTablesStatic(DEFLATE_FIXED_LITERAL_LENGTHS)
+	static readonly #fixedDistances: readonly [primary: Int32Array, secondary: Int32Array] =
+		InflateDecoder.#buildTablesStatic(DEFLATE_FIXED_DISTANCE_LENGTHS)
+	static readonly #lengthBase: Uint16Array = Uint16Array.from(
+		DEFLATE_LENGTH_CODES,
+		([base]) => base,
+	)
+	static readonly #lengthExtra: Uint8Array = Uint8Array.from(
+		DEFLATE_LENGTH_CODES,
+		([, extra]) => extra,
+	)
+	static readonly #distBase: Uint16Array = Uint16Array.from(
+		DEFLATE_DISTANCE_CODES,
+		([base]) => base,
+	)
+	static readonly #distExtra: Uint8Array = Uint8Array.from(
+		DEFLATE_DISTANCE_CODES,
+		([, extra]) => extra,
+	)
+	static readonly #codeOrder: Uint8Array = Uint8Array.from(DEFLATE_CODE_ORDER)
+
 	readonly #bytes: Uint8Array
 	readonly #limit: number | undefined
 	readonly #checksum: boolean
@@ -76,9 +98,9 @@ export class InflateDecoder implements InflateDecoderInterface {
 	decompress(): Uint8Array<ArrayBuffer> {
 		this.#checkZlibHeader(true)
 		const body = this.#bytes.subarray(2)
-		const [endBit, output] = this.#inflateStream(body, this.#limit, false)
+		const [endByte, output] = this.#inflateStream(body, this.#limit, false)
 		if (this.#checksum) {
-			const trailerOffset = 2 + Math.ceil(endBit / 8)
+			const trailerOffset = 2 + endByte
 			if (trailerOffset + 4 > this.#bytes.length) {
 				throw new ImageError('The zlib stream is missing its 4-byte Adler-32 trailer.', {
 					code: 'FORMAT',
@@ -180,176 +202,247 @@ export class InflateDecoder implements InflateDecoderInterface {
 		}
 	}
 
-	#peekBits(bytes: Uint8Array, position: number, count: number): number {
-		const index = Math.floor(position / 8)
-		const word =
-			((bytes[index] ?? 0) |
-				((bytes[index + 1] ?? 0) << 8) |
-				((bytes[index + 2] ?? 0) << 16) |
-				((bytes[index + 3] ?? 0) << 24)) >>>
-			0
-		return (word >>> (position % 8)) & ((1 << count) - 1)
-	}
-
-	#readBits(bytes: Uint8Array, position: number, count: number): number {
-		if (position + count > bytes.length * 8) {
-			throw new ImageError(
-				`The deflate stream ends inside a block at bit ${position} (need ${count} bits).`,
-				{ code: 'FORMAT', context: { position, count, length: bytes.length } },
-			)
-		}
-		return this.#peekBits(bytes, position, count)
-	}
-
-	#reverseCode(code: number, bits: number): number {
+	static #reverseCodeStatic(code: number, bits: number): number {
 		const pairs = ((code & 0xaaaa) >>> 1) | ((code & 0x5555) << 1)
 		const nibbles = ((pairs & 0xcccc) >>> 2) | ((pairs & 0x3333) << 2)
 		const octets = ((nibbles & 0xf0f0) >>> 4) | ((nibbles & 0x0f0f) << 4)
 		return (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
 	}
 
-	#buildTable(lengths: ArrayLike<number>): Int32Array {
-		const sizes = Array.from(lengths)
-		const counts = Array.from({ length: 16 }, (_, bits) =>
-			bits === 0 ? 0 : sizes.filter((size) => size === bits).length,
-		)
-		const firsts = new Uint32Array(16)
-		const offsets = new Uint32Array(16)
-		for (let bits = 2; bits < 16; bits += 1) {
-			firsts[bits] = ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
-			offsets[bits] = (offsets[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)
-		}
-		const crowded = counts.findIndex(
-			(count, bits) => count > 0 && (firsts[bits] ?? 0) + count > 1 << bits,
-		)
-		if (crowded !== -1) {
-			throw new ImageError(
-				`The deflate stream defines ${counts[crowded] ?? 0} codes of length ${crowded}, overflowing prefix space.`,
-				{ code: 'FORMAT', context: { length: crowded, count: counts[crowded] ?? 0 } },
-			)
-		}
-		const order = sizes
-			.flatMap((size, symbol) => (size > 0 ? [symbol] : []))
-			.toSorted((left, right) => (sizes[left] ?? 0) - (sizes[right] ?? 0))
-		const ranks = new Map(order.map((symbol, rank) => [symbol, rank] as const))
-		const maxBits = sizes.reduce((peak, size) => Math.max(peak, size), 1)
-		const levels = Array.from(
-			{ length: maxBits + 1 },
-			(_, bits) =>
-				new Map(
-					sizes.flatMap((size, symbol) => {
-						if (size !== bits || bits <= 0) return []
-						const rank = ranks.get(symbol) ?? 0
-						const code = (firsts[bits] ?? 0) + rank - (offsets[bits] ?? 0)
-						return [[this.#reverseCode(code, bits), (symbol << 4) | bits] as const]
-					}),
-				),
-		)
-		return Int32Array.from({ length: 1 << maxBits }, (_, slot) => {
-			for (let bits = 1; bits <= maxBits; bits += 1) {
-				const found = levels[bits]?.get(slot & ((1 << bits) - 1))
-				if (found !== undefined) return found
+	static #buildTablesStatic(
+		lengths: ArrayLike<number>,
+	): readonly [primary: Int32Array, secondary: Int32Array] {
+		const counts = new Uint16Array(16)
+		const lenCount = lengths.length
+		for (let symbol = 0; symbol < lenCount; symbol += 1) {
+			const bits = lengths[symbol] ?? 0
+			if (bits > 0 && bits < 16) {
+				counts[bits] = (counts[bits] ?? 0) + 1
 			}
-			return 0
-		})
-	}
-
-	#readSymbol(bytes: Uint8Array, position: number, table: Int32Array): number {
-		const entry = table[this.#peekBits(bytes, position, 31 - Math.clz32(table.length))] ?? 0
-		const bits = entry & 15
-		if (bits === 0) {
-			throw new ImageError(
-				`The deflate stream holds an undefined Huffman code at bit ${position}.`,
-				{ code: 'FORMAT', context: { position } },
-			)
 		}
-		if (position + bits > bytes.length * 8) {
-			throw new ImageError(`The deflate stream ends inside a Huffman code at bit ${position}.`, {
-				code: 'FORMAT',
-				context: { position, length: bytes.length },
-			})
+		const firsts = new Uint32Array(16)
+		const nextCode = new Uint32Array(16)
+		for (let bits = 1; bits < 16; bits += 1) {
+			const count = counts[bits] ?? 0
+			const start = bits === 1 ? 0 : ((firsts[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
+			if (count > 0 && start + count > 1 << bits) {
+				throw new ImageError(
+					`The deflate stream defines ${count} codes of length ${bits}, overflowing prefix space.`,
+					{ code: 'FORMAT', context: { length: bits, count } },
+				)
+			}
+			firsts[bits] = start
+			nextCode[bits] = start
 		}
-		return entry
+		const primary = new Int32Array(512)
+		const subMax = new Uint8Array(512)
+		const codes = new Uint16Array(lenCount)
+		let hasLong = false
+		for (let symbol = 0; symbol < lenCount; symbol += 1) {
+			const bits = lengths[symbol] ?? 0
+			if (bits === 0) continue
+			const code = nextCode[bits] ?? 0
+			nextCode[bits] = code + 1
+			const rev = InflateDecoder.#reverseCodeStatic(code, bits)
+			codes[symbol] = rev
+			if (bits <= 9) {
+				const entry = (symbol << 4) | bits
+				const step = 1 << bits
+				for (let slot = rev; slot < 512; slot += step) {
+					primary[slot] = entry
+				}
+			} else {
+				hasLong = true
+				const prefix = rev & 511
+				if (bits > (subMax[prefix] ?? 0)) {
+					subMax[prefix] = bits
+				}
+			}
+		}
+		if (!hasLong) return [primary, new Int32Array(0)]
+		let subTotal = 0
+		for (let prefix = 0; prefix < 512; prefix += 1) {
+			const maxLen = subMax[prefix] ?? 0
+			if (maxLen > 9) {
+				const subBits = maxLen - 9
+				primary[prefix] = ~((subTotal << 4) | subBits)
+				subTotal += 1 << subBits
+			}
+		}
+		const secondary = new Int32Array(subTotal)
+		for (let symbol = 0; symbol < lenCount; symbol += 1) {
+			const bits = lengths[symbol] ?? 0
+			if (bits <= 9) continue
+			const rev = codes[symbol] ?? 0
+			const subDesc = ~(primary[rev & 511] ?? 0)
+			const subOffset = subDesc >>> 4
+			const subLimit = 1 << (subDesc & 15)
+			const subLen = bits - 9
+			const subEntry = (symbol << 4) | subLen
+			const step = 1 << subLen
+			for (let slot = rev >>> 9; slot < subLimit; slot += step) {
+				secondary[subOffset + slot] = subEntry
+			}
+		}
+		return [primary, secondary]
 	}
 
 	#growOutput(
 		output: Uint8Array<ArrayBuffer>,
-		length: number,
+		written: number,
 		need: number,
+		limit: number | undefined,
 	): Uint8Array<ArrayBuffer> {
-		if (length + need <= output.length) return output
-		const grown = new Uint8Array(Math.max(output.length * 2, length + need))
-		grown.set(output.subarray(0, length))
+		if (written + need <= output.length) return output
+		const doubled = output.length === 0 ? Math.max(1024, need) : output.length * 2
+		const wanted = Math.max(doubled, written + need)
+		const nextSize = limit !== undefined ? Math.min(limit, wanted) : wanted
+		const grown = new Uint8Array(nextSize)
+		if (written > 0) {
+			grown.set(output.subarray(0, written))
+		}
 		return grown
 	}
 
-	#inflateStored(
+	#refillBits(
 		bytes: Uint8Array,
-		position: number,
-		history: Uint8Array<ArrayBuffer>,
-		limit: number | undefined,
-		stopAtLimit: boolean,
-	): readonly [position: number, output: Uint8Array<ArrayBuffer>] {
-		const start = Math.ceil(position / 8)
-		const size = this.#readBits(bytes, start * 8, 16)
-		const check = this.#readBits(bytes, start * 8 + 16, 16)
-		if (check !== (size ^ 0xffff)) {
-			throw new ImageError(
-				`Stored deflate block length ${size} does not match complement ${check}.`,
-				{ code: 'FORMAT', context: { size, check } },
-			)
+		initBytePos: number,
+		initBitBuf: number,
+		initBitCount: number,
+		need: number,
+	): readonly [bytePos: number, bitBuf: number, bitCount: number] {
+		const byteLen = bytes.length
+		let bytePos = initBytePos
+		let bitBuf = initBitBuf >>> 0
+		let bitCount = initBitCount
+		for (let i = 0; i < 4; i += 1) {
+			if (bitCount >= need || bytePos >= byteLen) break
+			bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+			bytePos += 1
+			bitCount += 8
 		}
-		const end = start + 4 + size
-		if (end > bytes.length) {
-			throw new ImageError(
-				`Stored deflate block of ${size} bytes runs past the ${bytes.length}-byte stream.`,
-				{ code: 'FORMAT', context: { size, length: bytes.length } },
-			)
+		return [bytePos, bitBuf, bitCount]
+	}
+
+	#readCodeLengths(
+		bytes: Uint8Array,
+		initBytePos: number,
+		initBitBuf: number,
+		initBitCount: number,
+		codeCount: number,
+	): readonly [codeLengths: Uint8Array, bytePos: number, bitBuf: number, bitCount: number] {
+		const byteLen = bytes.length
+		const codeOrder = InflateDecoder.#codeOrder
+		const codeLengths = new Uint8Array(19)
+		let bytePos = initBytePos
+		let bitBuf = initBitBuf >>> 0
+		let bitCount = initBitCount
+		for (let rank = 0; rank < codeCount; rank += 1) {
+			const [nextPos, nextBuf, nextCount] = this.#refillBits(bytes, bytePos, bitBuf, bitCount, 3)
+			if (nextCount < 3) {
+				throw new ImageError(
+					`The deflate stream ends inside dynamic code-length lengths at byte ${nextPos}.`,
+					{ code: 'FORMAT', context: { bytePos: nextPos, length: byteLen } },
+				)
+			}
+			codeLengths[codeOrder[rank] ?? 0] = nextBuf & 7
+			bytePos = nextPos
+			bitBuf = nextBuf >>> 3
+			bitCount = nextCount - 3
 		}
-		const nextLength = history.length + size
-		if (!stopAtLimit && limit !== undefined && nextLength > limit) {
-			throw new ImageError(
-				`Inflated output (${nextLength} bytes) exceeds the configured limit (${limit} bytes).`,
-				{ code: 'LIMIT', context: { length: nextLength, limit } },
-			)
-		}
-		const targetLength =
-			stopAtLimit && limit !== undefined ? Math.min(nextLength, limit) : nextLength
-		const copySize = targetLength - history.length
-		const output = new Uint8Array(targetLength)
-		output.set(history)
-		output.set(bytes.subarray(start + 4, start + 4 + copySize), history.length)
-		return [end * 8, output]
+		return [codeLengths, bytePos, bitBuf, bitCount]
 	}
 
 	#readDynamicTables(
 		bytes: Uint8Array,
-		position: number,
-	): readonly [position: number, literals: Int32Array, distances: Int32Array] {
-		const literalCount = this.#readBits(bytes, position, 5) + 257
-		const distanceCount = this.#readBits(bytes, position + 5, 5) + 1
-		const codeCount = this.#readBits(bytes, position + 10, 4) + 4
-		const codes = this.#buildTable(
-			Array.from({ length: 19 }, (_, symbol) => {
-				const rank = DEFLATE_CODE_ORDER.findIndex((entry) => entry === symbol)
-				return rank < codeCount ? this.#readBits(bytes, position + 14 + rank * 3, 3) : 0
-			}),
+		initBytePos: number,
+		initBitBuf: number,
+		initBitCount: number,
+	): readonly [
+		litPrimary: Int32Array,
+		litSecondary: Int32Array,
+		distPrimary: Int32Array,
+		distSecondary: Int32Array,
+		bytePos: number,
+		bitBuf: number,
+		bitCount: number,
+	] {
+		const byteLen = bytes.length
+		const [headPos, headBuf, headCount] = this.#refillBits(
+			bytes,
+			initBytePos,
+			initBitBuf,
+			initBitCount,
+			14,
 		)
+		if (headCount < 14) {
+			throw new ImageError(`The deflate stream ends inside a dynamic header at byte ${headPos}.`, {
+				code: 'FORMAT',
+				context: { bytePos: headPos, length: byteLen },
+			})
+		}
+		const literalCount = (headBuf & 31) + 257
+		const distanceCount = ((headBuf >>> 5) & 31) + 1
+		const codeCount = ((headBuf >>> 10) & 15) + 4
+		const [codeLengths, clPos, clBuf, clCount] = this.#readCodeLengths(
+			bytes,
+			headPos,
+			headBuf >>> 14,
+			headCount - 14,
+			codeCount,
+		)
+		const [codePrimary] = InflateDecoder.#buildTablesStatic(codeLengths)
 		const total = literalCount + distanceCount
 		const lengths = new Uint8Array(total)
-		let cursor = position + 14 + codeCount * 3
 		let filled = 0
+		let bytePos = clPos
+		let bitBuf = clBuf
+		let bitCount = clCount
 		for (let step = 0; step < total; step += 1) {
-			const entry = this.#readSymbol(bytes, cursor, codes)
+			const [refPos, refBuf, refCount] = this.#refillBits(bytes, bytePos, bitBuf, bitCount, 15)
+			const entry = codePrimary[refBuf & 511] ?? 0
+			const bits = entry & 15
+			if (bits === 0) {
+				throw new ImageError(
+					`The deflate stream holds an undefined code-length Huffman code at byte ${refPos}.`,
+					{ code: 'FORMAT', context: { bytePos: refPos } },
+				)
+			}
+			if (bits > refCount) {
+				throw new ImageError(
+					`The deflate stream ends inside a code-length Huffman code at byte ${refPos}.`,
+					{ code: 'FORMAT', context: { bytePos: refPos, length: byteLen } },
+				)
+			}
 			const symbol = entry >>> 4
-			cursor += entry & 15
+			const afterPos = refPos
+			const afterBuf = refBuf >>> bits
+			const afterCount = refCount - bits
 			if (symbol < 16) {
 				lengths[filled] = symbol
 				filled += 1
+				bytePos = afterPos
+				bitBuf = afterBuf
+				bitCount = afterCount
 			} else {
 				const extra = symbol === 16 ? 2 : symbol === 17 ? 3 : 7
-				const repeat = (symbol === 18 ? 11 : 3) + this.#readBits(bytes, cursor, extra)
-				cursor += extra
+				const [repPos, repBuf, repCount] = this.#refillBits(
+					bytes,
+					afterPos,
+					afterBuf,
+					afterCount,
+					extra,
+				)
+				if (repCount < extra) {
+					throw new ImageError(
+						`The deflate stream ends inside a code-length repeat at byte ${repPos}.`,
+						{ code: 'FORMAT', context: { bytePos: repPos, length: byteLen } },
+					)
+				}
+				const repeat = (symbol === 18 ? 11 : 3) + (repBuf & ((1 << extra) - 1))
+				bytePos = repPos
+				bitBuf = repBuf >>> extra
+				bitCount = repCount - extra
 				if ((symbol === 16 && filled === 0) || filled + repeat > total) {
 					throw new ImageError(
 						`Dynamic deflate code-length repeat (${repeat} at ${filled}/${total}) is invalid.`,
@@ -357,17 +450,17 @@ export class InflateDecoder implements InflateDecoderInterface {
 					)
 				}
 				const value = symbol === 16 ? (lengths[filled - 1] ?? 0) : 0
-				for (let index = 0; index < repeat; index += 1) {
-					lengths[filled + index] = value
-				}
+				lengths.fill(value, filled, filled + repeat)
 				filled += repeat
 			}
 			if (filled === total) {
-				return [
-					cursor,
-					this.#buildTable(lengths.subarray(0, literalCount)),
-					this.#buildTable(lengths.subarray(literalCount)),
-				]
+				const [litPrimary, litSecondary] = InflateDecoder.#buildTablesStatic(
+					lengths.subarray(0, literalCount),
+				)
+				const [distPrimary, distSecondary] = InflateDecoder.#buildTablesStatic(
+					lengths.subarray(literalCount),
+				)
+				return [litPrimary, litSecondary, distPrimary, distSecondary, bytePos, bitBuf, bitCount]
 			}
 		}
 		throw new ImageError('Dynamic deflate stream ended short of its code-length tables.', {
@@ -378,58 +471,206 @@ export class InflateDecoder implements InflateDecoderInterface {
 
 	#inflateHuffmanBlock(
 		bytes: Uint8Array,
-		position: number,
-		literals: Int32Array,
-		distances: Int32Array,
-		history: Uint8Array<ArrayBuffer>,
+		initBytePos: number,
+		initBitBuf: number,
+		initBitCount: number,
+		litPrimary: Int32Array,
+		litSecondary: Int32Array,
+		distPrimary: Int32Array,
+		distSecondary: Int32Array,
+		buffer: Uint8Array<ArrayBuffer>,
+		written: number,
 		limit: number | undefined,
 		stopAtLimit: boolean,
-	): readonly [position: number, output: Uint8Array<ArrayBuffer>] {
-		let cursor = position
-		let output = this.#growOutput(history, history.length, Math.max(1024, history.length))
-		let end = history.length
-		const steps = bytes.length * 8 - position
-		for (let step = 0; step <= steps; step += 1) {
+	): readonly [
+		output: Uint8Array<ArrayBuffer>,
+		written: number,
+		bytePos: number,
+		bitBuf: number,
+		bitCount: number,
+	] {
+		const byteLen = bytes.length
+		const lengthBase = InflateDecoder.#lengthBase
+		const lengthExtra = InflateDecoder.#lengthExtra
+		const distBase = InflateDecoder.#distBase
+		const distExtra = InflateDecoder.#distExtra
+		const maxSteps = (byteLen - initBytePos) * 8 + initBitCount + 1
+		let bytePos = initBytePos
+		let bitBuf = initBitBuf >>> 0
+		let bitCount = initBitCount
+		let output = buffer
+		let end = written
+		for (let step = 0; step <= maxSteps; step += 1) {
 			if (stopAtLimit && limit !== undefined && end >= limit) {
-				return [cursor, output.slice(0, limit)]
+				return [output, limit, bytePos, bitBuf, bitCount]
 			}
-			const entry = this.#readSymbol(bytes, cursor, literals)
-			const symbol = entry >>> 4
-			cursor += entry & 15
-			if (symbol === 256) return [cursor, output.slice(0, end)]
-			if (symbol < 256) {
+			if (bitCount < 15) {
+				if (bytePos < byteLen) {
+					bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+					bytePos += 1
+					bitCount += 8
+				}
+				if (bitCount < 15 && bytePos < byteLen) {
+					bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+					bytePos += 1
+					bitCount += 8
+				}
+			}
+			const litEntry = litPrimary[bitBuf & 511] ?? 0
+			const litSymbol =
+				litEntry > 0
+					? litEntry >>> 4
+					: litEntry < 0
+						? (litSecondary[(~litEntry >>> 4) + ((bitBuf >>> 9) & ((1 << (~litEntry & 15)) - 1))] ??
+								0) >>> 4
+						: -1
+			const litBits =
+				litEntry > 0
+					? litEntry & 15
+					: litEntry < 0
+						? ((litSecondary[
+								(~litEntry >>> 4) + ((bitBuf >>> 9) & ((1 << (~litEntry & 15)) - 1))
+							] ?? 0) &
+								15) +
+							9
+						: 0
+			if (litSymbol < 0 || litBits === 0 || (litEntry < 0 && litBits === 9)) {
+				throw new ImageError(
+					`The deflate stream holds an undefined Huffman code at byte ${bytePos}.`,
+					{ code: 'FORMAT', context: { bytePos } },
+				)
+			}
+			if (litBits > bitCount) {
+				throw new ImageError(`The deflate stream ends inside a Huffman code at byte ${bytePos}.`, {
+					code: 'FORMAT',
+					context: { bytePos, length: byteLen },
+				})
+			}
+			bitBuf >>>= litBits
+			bitCount -= litBits
+			if (litSymbol === 256) {
+				return [output, end, bytePos, bitBuf, bitCount]
+			}
+			if (litSymbol < 256) {
 				if (!stopAtLimit && limit !== undefined && end + 1 > limit) {
 					throw new ImageError(`Inflated output exceeds the configured limit (${limit} bytes).`, {
 						code: 'LIMIT',
 						context: { length: end + 1, limit },
 					})
 				}
-				output = this.#growOutput(output, end, 1)
-				output[end] = symbol
+				if (end >= output.length) {
+					output = this.#growOutput(output, end, 1, limit)
+				}
+				output[end] = litSymbol
 				end += 1
 			} else {
-				const lengthEntry = DEFLATE_LENGTH_CODES[symbol - 257]
-				if (lengthEntry === undefined) {
-					throw new ImageError(`Deflate length symbol ${symbol} is past 285.`, {
+				const lenIdx = litSymbol - 257
+				if (lenIdx >= 29) {
+					throw new ImageError(`Deflate length symbol ${litSymbol} is past 285.`, {
 						code: 'FORMAT',
-						context: { symbol, position: cursor },
+						context: { symbol: litSymbol, bytePos },
 					})
 				}
-				const [base, extra] = lengthEntry
-				const size = base + this.#readBits(bytes, cursor, extra)
-				cursor += extra
-				const code = this.#readSymbol(bytes, cursor, distances)
-				cursor += code & 15
-				const distanceEntry = DEFLATE_DISTANCE_CODES[code >>> 4]
-				if (distanceEntry === undefined) {
-					throw new ImageError(`Deflate distance symbol ${code >>> 4} is past 29.`, {
+				const extraL = lengthExtra[lenIdx] ?? 0
+				if (extraL > 0) {
+					if (bitCount < extraL) {
+						if (bytePos >= byteLen) {
+							throw new ImageError(
+								`The deflate stream ends inside length extra bits at byte ${bytePos}.`,
+								{ code: 'FORMAT', context: { bytePos, length: byteLen } },
+							)
+						}
+						bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+						bytePos += 1
+						bitCount += 8
+					}
+					if (bitCount < extraL) {
+						throw new ImageError(
+							`The deflate stream ends inside length extra bits at byte ${bytePos}.`,
+							{ code: 'FORMAT', context: { bytePos, length: byteLen } },
+						)
+					}
+				}
+				const size = (lengthBase[lenIdx] ?? 3) + (extraL > 0 ? bitBuf & ((1 << extraL) - 1) : 0)
+				bitBuf >>>= extraL
+				bitCount -= extraL
+
+				if (bitCount < 15) {
+					if (bytePos < byteLen) {
+						bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+						bytePos += 1
+						bitCount += 8
+					}
+					if (bitCount < 15 && bytePos < byteLen) {
+						bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+						bytePos += 1
+						bitCount += 8
+					}
+				}
+				const distEntry = distPrimary[bitBuf & 511] ?? 0
+				const distSymbol =
+					distEntry > 0
+						? distEntry >>> 4
+						: distEntry < 0
+							? (distSecondary[
+									(~distEntry >>> 4) + ((bitBuf >>> 9) & ((1 << (~distEntry & 15)) - 1))
+								] ?? 0) >>> 4
+							: -1
+				const distBits =
+					distEntry > 0
+						? distEntry & 15
+						: distEntry < 0
+							? ((distSecondary[
+									(~distEntry >>> 4) + ((bitBuf >>> 9) & ((1 << (~distEntry & 15)) - 1))
+								] ?? 0) &
+									15) +
+								9
+							: 0
+				if (distSymbol < 0 || distBits === 0 || (distEntry < 0 && distBits === 9)) {
+					throw new ImageError(
+						`The deflate stream holds an undefined distance Huffman code at byte ${bytePos}.`,
+						{ code: 'FORMAT', context: { bytePos } },
+					)
+				}
+				if (distBits > bitCount) {
+					throw new ImageError(
+						`The deflate stream ends inside a distance Huffman code at byte ${bytePos}.`,
+						{ code: 'FORMAT', context: { bytePos, length: byteLen } },
+					)
+				}
+				bitBuf >>>= distBits
+				bitCount -= distBits
+				if (distSymbol >= 30) {
+					throw new ImageError(`Deflate distance symbol ${distSymbol} is past 29.`, {
 						code: 'FORMAT',
-						context: { symbol: code >>> 4, position: cursor },
+						context: { symbol: distSymbol, bytePos },
 					})
 				}
-				const [start, more] = distanceEntry
-				const distance = start + this.#readBits(bytes, cursor, more)
-				cursor += more
+				const extraD = distExtra[distSymbol] ?? 0
+				if (extraD > 0) {
+					if (bitCount < extraD) {
+						if (bytePos < byteLen) {
+							bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+							bytePos += 1
+							bitCount += 8
+						}
+						if (bitCount < extraD && bytePos < byteLen) {
+							bitBuf = (bitBuf | ((bytes[bytePos] ?? 0) << bitCount)) >>> 0
+							bytePos += 1
+							bitCount += 8
+						}
+					}
+					if (bitCount < extraD) {
+						throw new ImageError(
+							`The deflate stream ends inside distance extra bits at byte ${bytePos}.`,
+							{ code: 'FORMAT', context: { bytePos, length: byteLen } },
+						)
+					}
+				}
+				const distance =
+					(distBase[distSymbol] ?? 1) + (extraD > 0 ? bitBuf & ((1 << extraD) - 1) : 0)
+				bitBuf >>>= extraD
+				bitCount -= extraD
 				if (distance > end) {
 					throw new ImageError(
 						`Deflate back-reference distance ${distance} exceeds ${end} written bytes.`,
@@ -444,16 +685,24 @@ export class InflateDecoder implements InflateDecoderInterface {
 				}
 				const copyLength =
 					stopAtLimit && limit !== undefined ? Math.min(size, Math.max(0, limit - end)) : size
-				output = this.#growOutput(output, end, copyLength)
-				for (let index = 0; index < copyLength; index += 1) {
-					output[end + index] = output[end + index - distance] ?? 0
+				if (end + copyLength > output.length) {
+					output = this.#growOutput(output, end, copyLength, limit)
+				}
+				if (distance >= copyLength) {
+					output.copyWithin(end, end - distance, end - distance + copyLength)
+				} else if (distance === 1) {
+					output.fill(output[end - 1] ?? 0, end, end + copyLength)
+				} else {
+					for (let index = 0; index < copyLength; index += 1) {
+						output[end + index] = output[end + index - distance] ?? 0
+					}
 				}
 				end += copyLength
 			}
 		}
 		throw new ImageError('Deflate block ended before its end-of-block symbol.', {
 			code: 'FORMAT',
-			context: { position: cursor },
+			context: { bytePos },
 		})
 	}
 
@@ -461,61 +710,131 @@ export class InflateDecoder implements InflateDecoderInterface {
 		bytes: Uint8Array,
 		limit: number | undefined,
 		stopAtLimit: boolean,
-	): readonly [position: number, output: Uint8Array<ArrayBuffer>] {
-		let position = 0
-		let output: Uint8Array<ArrayBuffer> = new Uint8Array(0)
-		for (let block = 0; block <= bytes.length * 8; block += 1) {
-			const final = this.#readBits(bytes, position, 1)
-			const encoding = this.#readBits(bytes, position + 1, 2)
-			if (encoding === 3) {
-				throw new ImageError(`Deflate stream holds reserved block type 3 at bit ${position}.`, {
+	): readonly [endByte: number, output: Uint8Array<ArrayBuffer>] {
+		const byteLen = bytes.length
+		const [fixedLitPrimary, fixedLitSecondary] = InflateDecoder.#fixedLiterals
+		const [fixedDistPrimary, fixedDistSecondary] = InflateDecoder.#fixedDistances
+		const initialSize =
+			limit !== undefined ? Math.min(limit, Math.max(16, byteLen * 2)) : Math.max(1024, byteLen * 2)
+		let output: Uint8Array<ArrayBuffer> = new Uint8Array(initialSize)
+		let written = 0
+		let bytePos = 0
+		let bitBuf = 0
+		let bitCount = 0
+		for (let block = 0; block <= byteLen * 8; block += 1) {
+			const [refPos, refBuf, refCount] = this.#refillBits(bytes, bytePos, bitBuf, bitCount, 3)
+			if (refCount < 3) {
+				throw new ImageError(`The deflate stream ends inside a block header at byte ${refPos}.`, {
 					code: 'FORMAT',
-					context: { position },
+					context: { bytePos: refPos, length: byteLen },
+				})
+			}
+			const final = refBuf & 1
+			const encoding = (refBuf >>> 1) & 3
+			const headPos = refPos
+			const headBuf = refBuf >>> 3
+			const headCount = refCount - 3
+			if (encoding === 3) {
+				throw new ImageError(`Deflate stream holds reserved block type 3 at byte ${headPos}.`, {
+					code: 'FORMAT',
+					context: { bytePos: headPos },
 				})
 			}
 			if (encoding === 0) {
-				const [after, inflated] = this.#inflateStored(
-					bytes,
-					position + 3,
-					output,
-					limit,
-					stopAtLimit,
-				)
-				position = after
-				output = inflated
+				const alignedByte = headPos - (headCount >> 3)
+				if (alignedByte + 4 > byteLen) {
+					throw new ImageError(
+						`Stored deflate block header at byte ${alignedByte} runs past ${byteLen} bytes.`,
+						{ code: 'FORMAT', context: { offset: alignedByte, length: byteLen } },
+					)
+				}
+				const size = (bytes[alignedByte] ?? 0) | ((bytes[alignedByte + 1] ?? 0) << 8)
+				const check = (bytes[alignedByte + 2] ?? 0) | ((bytes[alignedByte + 3] ?? 0) << 8)
+				if (check !== (size ^ 0xffff)) {
+					throw new ImageError(
+						`Stored deflate block length ${size} does not match complement ${check}.`,
+						{ code: 'FORMAT', context: { size, check } },
+					)
+				}
+				const dataStart = alignedByte + 4
+				const dataEnd = dataStart + size
+				if (dataEnd > byteLen) {
+					throw new ImageError(
+						`Stored deflate block of ${size} bytes runs past the ${byteLen}-byte stream.`,
+						{ code: 'FORMAT', context: { size, length: byteLen } },
+					)
+				}
+				const nextLength = written + size
+				if (!stopAtLimit && limit !== undefined && nextLength > limit) {
+					throw new ImageError(
+						`Inflated output (${nextLength} bytes) exceeds the configured limit (${limit} bytes).`,
+						{ code: 'LIMIT', context: { length: nextLength, limit } },
+					)
+				}
+				const copySize =
+					stopAtLimit && limit !== undefined ? Math.min(size, Math.max(0, limit - written)) : size
+				if (written + copySize > output.length) {
+					output = this.#growOutput(output, written, copySize, limit)
+				}
+				if (copySize > 0) {
+					output.set(bytes.subarray(dataStart, dataStart + copySize), written)
+					written += copySize
+				}
+				bytePos = dataEnd
+				bitBuf = 0
+				bitCount = 0
 			} else if (encoding === 1) {
-				const [after, inflated] = this.#inflateHuffmanBlock(
+				const [nextOutput, nextWritten, nextPos, nextBuf, nextCount] = this.#inflateHuffmanBlock(
 					bytes,
-					position + 3,
-					this.#buildTable(DEFLATE_FIXED_LITERAL_LENGTHS),
-					this.#buildTable(DEFLATE_FIXED_DISTANCE_LENGTHS),
+					headPos,
+					headBuf,
+					headCount,
+					fixedLitPrimary,
+					fixedLitSecondary,
+					fixedDistPrimary,
+					fixedDistSecondary,
 					output,
+					written,
 					limit,
 					stopAtLimit,
 				)
-				position = after
-				output = inflated
+				output = nextOutput
+				written = nextWritten
+				bytePos = nextPos
+				bitBuf = nextBuf
+				bitCount = nextCount
 			} else {
-				const [start, literals, distances] = this.#readDynamicTables(bytes, position + 3)
-				const [after, inflated] = this.#inflateHuffmanBlock(
+				const [litPrimary, litSecondary, distPrimary, distSecondary, dynPos, dynBuf, dynCount] =
+					this.#readDynamicTables(bytes, headPos, headBuf, headCount)
+				const [nextOutput, nextWritten, nextPos, nextBuf, nextCount] = this.#inflateHuffmanBlock(
 					bytes,
-					start,
-					literals,
-					distances,
+					dynPos,
+					dynBuf,
+					dynCount,
+					litPrimary,
+					litSecondary,
+					distPrimary,
+					distSecondary,
 					output,
+					written,
 					limit,
 					stopAtLimit,
 				)
-				position = after
-				output = inflated
+				output = nextOutput
+				written = nextWritten
+				bytePos = nextPos
+				bitBuf = nextBuf
+				bitCount = nextCount
 			}
-			if (final === 1 || (stopAtLimit && limit !== undefined && output.length >= limit)) {
-				return [position, stopAtLimit && limit !== undefined ? output.slice(0, limit) : output]
+			if (final === 1 || (stopAtLimit && limit !== undefined && written >= limit)) {
+				const finalCount = stopAtLimit && limit !== undefined ? Math.min(written, limit) : written
+				const endByte = bytePos - (bitCount >> 3)
+				return [endByte, finalCount === output.length ? output : output.slice(0, finalCount)]
 			}
 		}
 		throw new ImageError('Deflate stream holds no final block.', {
 			code: 'FORMAT',
-			context: { length: bytes.length },
+			context: { length: byteLen },
 		})
 	}
 }

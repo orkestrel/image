@@ -659,12 +659,49 @@ export function readImageDimensions(bytes: Uint8Array, limits?: ImageLimits): Im
  * ```
  */
 export function computeCRC32(bytes: Uint8Array, seed = 0): number {
-	let crc = (seed ^ 0xffff_ffff) >>> 0
-	for (let index = 0; index < bytes.length; index += 1) {
-		const entry = CRC32_TABLE[(crc ^ (bytes[index] ?? 0)) & 0xff] ?? 0
-		crc = (entry ^ (crc >>> 8)) >>> 0
+	const table0 = CRC32_TABLE
+	const len = bytes.length
+	const initial = (seed ^ 0xffff_ffff) >>> 0
+	if (len < 128) {
+		let crc = initial
+		for (let index = 0; index < len; index += 1) {
+			crc = ((table0[(crc ^ (bytes[index] ?? 0)) & 0xff] ?? 0) ^ (crc >>> 8)) >>> 0
+		}
+		return (crc ^ 0xffff_ffff) >>> 0
 	}
-	return (crc ^ 0xffff_ffff) >>> 0
+	const tables = new Uint32Array(1024)
+	for (let i = 0; i < 256; i += 1) {
+		const c0 = table0[i] ?? 0
+		const c1 = ((c0 >>> 8) ^ (table0[c0 & 0xff] ?? 0)) >>> 0
+		const c2 = ((c1 >>> 8) ^ (table0[c1 & 0xff] ?? 0)) >>> 0
+		const c3 = ((c2 >>> 8) ^ (table0[c2 & 0xff] ?? 0)) >>> 0
+		tables[i] = c0
+		tables[256 + i] = c1
+		tables[512 + i] = c2
+		tables[768 + i] = c3
+	}
+	const mainEnd = len & ~3
+	let crc = initial
+	for (let index = 0; index < mainEnd; index += 4) {
+		const c =
+			(crc ^
+				((bytes[index] ?? 0) |
+					((bytes[index + 1] ?? 0) << 8) |
+					((bytes[index + 2] ?? 0) << 16) |
+					((bytes[index + 3] ?? 0) << 24))) >>>
+			0
+		crc =
+			((tables[768 + (c & 0xff)] ?? 0) ^
+				(tables[512 + ((c >>> 8) & 0xff)] ?? 0) ^
+				(tables[256 + ((c >>> 16) & 0xff)] ?? 0) ^
+				(tables[c >>> 24] ?? 0)) >>>
+			0
+	}
+	let finalCrc = crc
+	for (let index = mainEnd; index < len; index += 1) {
+		finalCrc = ((tables[(finalCrc ^ (bytes[index] ?? 0)) & 0xff] ?? 0) ^ (finalCrc >>> 8)) >>> 0
+	}
+	return (finalCrc ^ 0xffff_ffff) >>> 0
 }
 
 /**
@@ -679,17 +716,20 @@ export function computeCRC32(bytes: Uint8Array, seed = 0): number {
  * ```
  */
 export function computeAdler32(bytes: Uint8Array): number {
+	const base = ZLIB_ADLER_BASE
+	const len = bytes.length
 	let s1 = 1
 	let s2 = 0
-	for (let index = 0; index < bytes.length; index += 1) {
-		s1 += bytes[index] ?? 0
-		s2 += s1
-		if ((index & 2047) === 2047) {
-			s1 %= ZLIB_ADLER_BASE
-			s2 %= ZLIB_ADLER_BASE
+	for (let offset = 0; offset < len; offset += 5552) {
+		const end = Math.min(offset + 5552, len)
+		for (let index = offset; index < end; index += 1) {
+			s1 += bytes[index] ?? 0
+			s2 += s1
 		}
+		s1 %= base
+		s2 %= base
 	}
-	return (((s2 % ZLIB_ADLER_BASE) << 16) | (s1 % ZLIB_ADLER_BASE)) >>> 0
+	return ((s2 << 16) | s1) >>> 0
 }
 
 /**
@@ -943,14 +983,29 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 	const header = readPNGHeader(bytes, limits)
 	const indexed = header.color === 3
 	const channels = PNG_CHANNELS[header.color] ?? 0
-	const firstData = ordered.findIndex((chunk) => chunk.tag === 'IDAT' && chunk.length > 0)
-	const firstIDAT = ordered.findIndex((chunk) => chunk.tag === 'IDAT')
-	const lastIDAT = ordered.findLastIndex((chunk) => chunk.tag === 'IDAT')
-	const paletteCount = ordered.filter((chunk) => chunk.tag === 'PLTE').length
-	const entriesBefore = ordered.map(
-		(_, index) =>
-			(ordered.slice(0, index).findLast((chunk) => chunk.tag === 'PLTE')?.length ?? 0) / 3,
-	)
+	const entriesBefore = new Float64Array(ordered.length)
+	let firstData = -1
+	let firstIDAT = -1
+	let lastIDAT = -1
+	let paletteCount = 0
+	let latestPalette = 0
+	for (let index = 0; index < ordered.length; index += 1) {
+		entriesBefore[index] = latestPalette
+		const chunk = ordered[index]
+		if (chunk === undefined) continue
+		if (chunk.tag === 'PLTE') {
+			paletteCount += 1
+			latestPalette = chunk.length / 3
+		} else if (chunk.tag === 'IDAT') {
+			if (firstIDAT === -1) firstIDAT = index
+			if (firstData === -1 && chunk.length > 0) firstData = index
+			lastIDAT = index
+		}
+	}
+	const foundFirstData = firstData
+	const foundFirstIDAT = firstIDAT
+	const foundLastIDAT = lastIDAT
+	const foundPaletteCount = paletteCount
 	const faults = ordered.flatMap((chunk, index): readonly string[] => {
 		const paletteEntries = entriesBefore[index] ?? 0
 		if (chunk.tag === 'IHDR')
@@ -961,15 +1016,16 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 			if (invalidLen) {
 				return [`a PLTE chunk of ${chunk.length} bytes, not a valid multiple of 3 up to 768`]
 			}
-			if (strict && paletteCount > 1) return ['multiple PLTE chunks in strict mode']
-			if (strict && firstIDAT !== -1 && index > firstIDAT) return ['a PLTE chunk after IDAT']
+			if (strict && foundPaletteCount > 1) return ['multiple PLTE chunks in strict mode']
+			if (strict && foundFirstIDAT !== -1 && index > foundFirstIDAT)
+				return ['a PLTE chunk after IDAT']
 			if (strict && (header.color === 0 || header.color === 4)) {
 				return [`a PLTE chunk for grayscale colour type ${header.color}`]
 			}
 			return []
 		}
 		if (chunk.tag === 'tRNS') {
-			if (firstData !== -1 && index > firstData) return ['a tRNS chunk after image data']
+			if (foundFirstData !== -1 && index > foundFirstData) return ['a tRNS chunk after image data']
 			if (indexed) {
 				return paletteEntries === 0
 					? ['a tRNS chunk before PLTE']
@@ -991,9 +1047,9 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 					: []
 		}
 		if (chunk.tag === 'IEND') {
-			return firstData === -1 ? ['no IDAT chunk holding image data'] : []
+			return foundFirstData === -1 ? ['no IDAT chunk holding image data'] : []
 		}
-		if (strict && firstIDAT !== -1 && index > firstIDAT && index < lastIDAT) {
+		if (strict && foundFirstIDAT !== -1 && index > foundFirstIDAT && index < foundLastIDAT) {
 			return [`non-consecutive IDAT chunks interrupted by "${chunk.tag}"`]
 		}
 		return (chunk.tag.charCodeAt(0) & 32) === 0 ? [`unknown critical chunk "${chunk.tag}"`] : []
@@ -1216,8 +1272,9 @@ export function unfilterPNG(
 		})
 	}
 	const output = new Uint8Array(rows * stride)
+	const rowSpan = stride + 1
 	for (let row = 0; row < rows; row += 1) {
-		const source = offset + row * (stride + 1)
+		const source = offset + row * rowSpan
 		const filter = bytes[source] ?? 0
 		if (!isPNGFilter(filter)) {
 			throw new ImageError(`PNG scanline ${row} names invalid filter code ${filter}, past 4.`, {
@@ -1225,14 +1282,81 @@ export function unfilterPNG(
 				context: { row, filter },
 			})
 		}
-		const previous = row > 0 ? output.subarray((row - 1) * stride, row * stride) : undefined
-		const reconstructed = unfilterPNGRow(
-			filter,
-			bytes.subarray(source + 1, source + 1 + stride),
-			previous,
-			step,
-		)
-		output.set(reconstructed, row * stride)
+		const srcStart = source + 1
+		const dstStart = row * stride
+		if (filter === 0) {
+			output.set(bytes.subarray(srcStart, srcStart + stride), dstStart)
+		} else if (filter === 1) {
+			const headEnd = Math.min(step, stride)
+			for (let index = 0; index < headEnd; index += 1) {
+				output[dstStart + index] = bytes[srcStart + index] ?? 0
+			}
+			for (let index = step; index < stride; index += 1) {
+				output[dstStart + index] =
+					((bytes[srcStart + index] ?? 0) + (output[dstStart + index - step] ?? 0)) & 255
+			}
+		} else if (filter === 2) {
+			if (row === 0) {
+				output.set(bytes.subarray(srcStart, srcStart + stride), dstStart)
+			} else {
+				const prevStart = dstStart - stride
+				for (let index = 0; index < stride; index += 1) {
+					output[dstStart + index] =
+						((bytes[srcStart + index] ?? 0) + (output[prevStart + index] ?? 0)) & 255
+				}
+			}
+		} else if (filter === 3) {
+			if (row === 0) {
+				const headEnd = Math.min(step, stride)
+				for (let index = 0; index < headEnd; index += 1) {
+					output[dstStart + index] = bytes[srcStart + index] ?? 0
+				}
+				for (let index = step; index < stride; index += 1) {
+					output[dstStart + index] =
+						((bytes[srcStart + index] ?? 0) + ((output[dstStart + index - step] ?? 0) >> 1)) & 255
+				}
+			} else {
+				const prevStart = dstStart - stride
+				const headEnd = Math.min(step, stride)
+				for (let index = 0; index < headEnd; index += 1) {
+					output[dstStart + index] =
+						((bytes[srcStart + index] ?? 0) + ((output[prevStart + index] ?? 0) >> 1)) & 255
+				}
+				for (let index = step; index < stride; index += 1) {
+					const left = output[dstStart + index - step] ?? 0
+					const up = output[prevStart + index] ?? 0
+					output[dstStart + index] = ((bytes[srcStart + index] ?? 0) + ((left + up) >> 1)) & 255
+				}
+			}
+		} else if (row === 0) {
+			const headEnd = Math.min(step, stride)
+			for (let index = 0; index < headEnd; index += 1) {
+				output[dstStart + index] = bytes[srcStart + index] ?? 0
+			}
+			for (let index = step; index < stride; index += 1) {
+				output[dstStart + index] =
+					((bytes[srcStart + index] ?? 0) + (output[dstStart + index - step] ?? 0)) & 255
+			}
+		} else {
+			const prevStart = dstStart - stride
+			const headEnd = Math.min(step, stride)
+			for (let index = 0; index < headEnd; index += 1) {
+				output[dstStart + index] =
+					((bytes[srcStart + index] ?? 0) + (output[prevStart + index] ?? 0)) & 255
+			}
+			for (let index = step; index < stride; index += 1) {
+				const left = output[dstStart + index - step] ?? 0
+				const up = output[prevStart + index] ?? 0
+				const corner = output[prevStart + index - step] ?? 0
+				const estimate = left + up - corner
+				const toLeft = estimate >= left ? estimate - left : left - estimate
+				const toUp = estimate >= up ? estimate - up : up - estimate
+				const toCorner = estimate >= corner ? estimate - corner : corner - estimate
+				const predicted =
+					toLeft <= toUp && toLeft <= toCorner ? left : toUp <= toCorner ? up : corner
+				output[dstStart + index] = ((bytes[srcStart + index] ?? 0) + predicted) & 255
+			}
+		}
 	}
 	return output
 }
@@ -1286,20 +1410,103 @@ export function readPNGPixels(
 	file: PNGFile,
 ): Uint8Array<ArrayBuffer> {
 	const { depth, color } = file.header
+	const rowBytes = columns * 3
+	const pixels = new Uint8Array(rowBytes * height)
+	if (depth === 8) {
+		if (color === 2) {
+			if (stride === rowBytes) {
+				pixels.set(rows.subarray(0, pixels.length))
+			} else {
+				for (let y = 0; y < height; y += 1) {
+					const src = y * stride
+					pixels.set(rows.subarray(src, src + rowBytes), y * rowBytes)
+				}
+			}
+			return pixels
+		}
+		if (color === 6) {
+			for (let y = 0; y < height; y += 1) {
+				const srcRow = y * stride
+				const dstRow = y * rowBytes
+				for (let x = 0; x < columns; x += 1) {
+					const src = srcRow + x * 4
+					const dst = dstRow + x * 3
+					pixels[dst] = rows[src] ?? 0
+					pixels[dst + 1] = rows[src + 1] ?? 0
+					pixels[dst + 2] = rows[src + 2] ?? 0
+				}
+			}
+			return pixels
+		}
+		if (color === 0) {
+			for (let y = 0; y < height; y += 1) {
+				const srcRow = y * stride
+				const dstRow = y * rowBytes
+				for (let x = 0; x < columns; x += 1) {
+					const v = rows[srcRow + x] ?? 0
+					const dst = dstRow + x * 3
+					pixels[dst] = v
+					pixels[dst + 1] = v
+					pixels[dst + 2] = v
+				}
+			}
+			return pixels
+		}
+		if (color === 4) {
+			for (let y = 0; y < height; y += 1) {
+				const srcRow = y * stride
+				const dstRow = y * rowBytes
+				for (let x = 0; x < columns; x += 1) {
+					const v = rows[srcRow + x * 2] ?? 0
+					const dst = dstRow + x * 3
+					pixels[dst] = v
+					pixels[dst + 1] = v
+					pixels[dst + 2] = v
+				}
+			}
+			return pixels
+		}
+		if (color === 3) {
+			const palette = file.palette
+			for (let y = 0; y < height; y += 1) {
+				const srcRow = y * stride
+				const dstRow = y * rowBytes
+				for (let x = 0; x < columns; x += 1) {
+					const p = (rows[srcRow + x] ?? 0) * 3
+					const dst = dstRow + x * 3
+					pixels[dst] = palette[p] ?? 0
+					pixels[dst + 1] = palette[p + 1] ?? 0
+					pixels[dst + 2] = palette[p + 2] ?? 0
+				}
+			}
+			return pixels
+		}
+	}
 	const scale = depth < 8 && color === 0 ? (PNG_DEPTH_SCALES[depth] ?? 1) : 1
 	const step = PNG_CHANNELS[color] ?? 1
-	const pixels = new Uint8Array(columns * height * 3)
-	for (let index = 0; index < pixels.length; index += 1) {
-		const channel = index % 3
-		const pixel = (index - channel) / 3
-		const column = pixel % columns
-		const start = ((pixel - column) / columns) * stride
-		pixels[index] =
-			color === 3
-				? (file.palette[readPNGSample(rows, start, column, depth) * 3 + channel] ?? 0)
-				: color === 0 || color === 4
-					? readPNGSample(rows, start, column * step, depth) * scale
-					: readPNGSample(rows, start, column * step + channel, depth)
+	const palette = file.palette
+	for (let y = 0; y < height; y += 1) {
+		const start = y * stride
+		const dstRow = y * rowBytes
+		for (let column = 0; column < columns; column += 1) {
+			const dst = dstRow + column * 3
+			if (color === 3) {
+				const p = readPNGSample(rows, start, column, depth) * 3
+				pixels[dst] = palette[p] ?? 0
+				pixels[dst + 1] = palette[p + 1] ?? 0
+				pixels[dst + 2] = palette[p + 2] ?? 0
+			} else if (color === 0 || color === 4) {
+				const v = readPNGSample(rows, start, column * step, depth) * scale
+				pixels[dst] = v
+				pixels[dst + 1] = v
+				pixels[dst + 2] = v
+			} else {
+				const base = column * step
+				pixels[dst] = readPNGSample(rows, start, base, depth)
+				pixels[dst + 1] = readPNGSample(rows, start, base + 1, depth)
+				pixels[dst + 2] = readPNGSample(rows, start, base + 2, depth)
+			}
+		}
 	}
 	return pixels
 }
@@ -1349,18 +1556,22 @@ export async function encodePNGStream(
 			context: { width, height },
 		})
 	}
+	if (typeof CompressionStream !== 'function') {
+		throw new ImageError(
+			'CompressionStream is unavailable in this runtime for streaming PNG encoding.',
+			{ code: 'UNSUPPORTED' },
+		)
+	}
 	const stride = width * 3
-	const ihdr = new Uint8Array(13)
-	const ihdrView = new DataView(ihdr.buffer)
-	ihdrView.setUint32(0, width, false)
-	ihdrView.setUint32(4, height, false)
-	ihdr[8] = 8
-	ihdr[9] = 2
-
+	const rowSpan = 1 + stride
 	const compressed = new CompressionStream('deflate')
 	const writer = compressed.writable.getWriter()
 	const readTask = new Response(compressed.readable).arrayBuffer()
-	const rowLog: number[] = []
+	const stripLog: Array<{
+		readonly rows: number
+		readonly total: number
+		readonly lastRow: Uint8Array
+	}> = []
 
 	try {
 		for await (const strip of strips) {
@@ -1377,22 +1588,56 @@ export async function encodePNGStream(
 					{ code: 'ARGUMENT', context: { stripWidth: strip.width, width } },
 				)
 			}
-			const priorRows = rowLog.reduce((sum, count) => sum + count, 0)
-			if (priorRows + strip.height > height) {
+			const prior = stripLog.at(-1)
+			const priorRows = prior?.total ?? 0
+			const priorRow = prior?.lastRow
+			const nextRows = priorRows + strip.height
+			if (nextRows > height) {
 				throw new ImageError(
-					`PNG strips produced ${priorRows + strip.height} rows, exceeding declared height ${height}.`,
-					{ code: 'FORMAT', context: { writtenRows: priorRows + strip.height, height } },
+					`PNG strips produced ${nextRows} rows, exceeding declared height ${height}.`,
+					{ code: 'ARGUMENT', context: { writtenRows: nextRows, height } },
 				)
 			}
-			rowLog.push(strip.height)
-			const raw = new Uint8Array(strip.height * (1 + stride))
+			const samples = strip.samples
+			const raw = new Uint8Array(strip.height * rowSpan)
 			for (let row = 0; row < strip.height; row += 1) {
-				raw[row * (1 + stride)] = 0
-				raw.set(strip.samples.subarray(row * stride, (row + 1) * stride), row * (1 + stride) + 1)
+				const src = row * stride
+				const dst = row * rowSpan
+				if (priorRows === 0 && row === 0) {
+					// First row of the image uses Sub filter (1).
+					raw[dst] = 1
+					const headEnd = Math.min(3, stride)
+					for (let index = 0; index < headEnd; index += 1) {
+						raw[dst + 1 + index] = samples[src + index] ?? 0
+					}
+					for (let index = 3; index < stride; index += 1) {
+						raw[dst + 1 + index] =
+							((samples[src + index] ?? 0) - (samples[src + index - 3] ?? 0)) & 255
+					}
+				} else if (row === 0) {
+					// First row of a subsequent strip uses Up filter (2) against prior strip's last row.
+					raw[dst] = 2
+					for (let index = 0; index < stride; index += 1) {
+						raw[dst + 1 + index] = ((samples[src + index] ?? 0) - (priorRow?.[index] ?? 0)) & 255
+					}
+				} else {
+					// Interior rows use Up filter (2) against the preceding row in the same strip.
+					raw[dst] = 2
+					const prevSrc = src - stride
+					for (let index = 0; index < stride; index += 1) {
+						raw[dst + 1 + index] =
+							((samples[src + index] ?? 0) - (samples[prevSrc + index] ?? 0)) & 255
+					}
+				}
 			}
+			stripLog.push({
+				rows: strip.height,
+				total: nextRows,
+				lastRow: samples.slice((strip.height - 1) * stride, strip.height * stride),
+			})
 			await writer.write(raw)
 		}
-		const writtenRows = rowLog.reduce((sum, count) => sum + count, 0)
+		const writtenRows = stripLog.reduce((sum, entry) => sum + entry.rows, 0)
 		if (writtenRows !== height) {
 			throw new ImageError(
 				`PNG strips produced ${writtenRows} rows, not the declared height ${height}.`,
@@ -1412,16 +1657,38 @@ export async function encodePNGStream(
 			cause: signal.reason,
 		})
 	}
-	const ihdrChunk = buildPNGChunk('IHDR', ihdr)
-	const idatChunk = buildPNGChunk('IDAT', idatBody)
-	const iendChunk = buildPNGChunk('IEND', new Uint8Array(0))
-	const output = new Uint8Array(
-		PNG_SIGNATURE.length + ihdrChunk.length + idatChunk.length + iendChunk.length,
-	)
+	const idatLen = idatBody.length
+	const output = new Uint8Array(8 + 25 + 12 + idatLen + 12)
+	const view = new DataView(output.buffer)
 	output.set(PNG_SIGNATURE, 0)
-	output.set(ihdrChunk, PNG_SIGNATURE.length)
-	output.set(idatChunk, PNG_SIGNATURE.length + ihdrChunk.length)
-	output.set(iendChunk, PNG_SIGNATURE.length + ihdrChunk.length + idatChunk.length)
+	view.setUint32(8, 13, false)
+	output[12] = 73
+	output[13] = 72
+	output[14] = 68
+	output[15] = 82
+	view.setUint32(16, width, false)
+	view.setUint32(20, height, false)
+	output[24] = 8
+	output[25] = 2
+	view.setUint32(29, computeCRC32(output.subarray(12, 29)), false)
+	const idatOffset = 33
+	view.setUint32(idatOffset, idatLen, false)
+	output[idatOffset + 4] = 73
+	output[idatOffset + 5] = 68
+	output[idatOffset + 6] = 65
+	output[idatOffset + 7] = 84
+	output.set(idatBody, idatOffset + 8)
+	view.setUint32(
+		idatOffset + 8 + idatLen,
+		computeCRC32(output.subarray(idatOffset + 4, idatOffset + 8 + idatLen)),
+		false,
+	)
+	const iendOffset = idatOffset + 12 + idatLen
+	output[iendOffset + 4] = 73
+	output[iendOffset + 5] = 69
+	output[iendOffset + 6] = 78
+	output[iendOffset + 7] = 68
+	view.setUint32(iendOffset + 8, 0xae42_6082, false)
 	return output
 }
 
@@ -1492,7 +1759,9 @@ export function computeJPEGIDCT(
 	coefficients: Int16Array,
 	quantizer: Uint16Array | Int32Array,
 ): Uint8Array<ArrayBuffer> {
-	const columns = Array.from({ length: 8 }, (_, column) => {
+	const [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = JPEG_IDCT
+	const work = new Float64Array(64)
+	for (let column = 0; column < 8; column += 1) {
 		const s0 = (coefficients[column] ?? 0) * (quantizer[column] ?? 0)
 		const s1 = (coefficients[column + 8] ?? 0) * (quantizer[column + 8] ?? 0)
 		const s2 = (coefficients[column + 16] ?? 0) * (quantizer[column + 16] ?? 0)
@@ -1503,42 +1772,81 @@ export function computeJPEGIDCT(
 		const s7 = (coefficients[column + 56] ?? 0) * (quantizer[column + 56] ?? 0)
 		if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
 			const dc = s0 * 4
-			return [dc, dc, dc, dc, dc, dc, dc, dc] as const
+			work[column] = dc
+			work[column + 8] = dc
+			work[column + 16] = dc
+			work[column + 24] = dc
+			work[column + 32] = dc
+			work[column + 40] = dc
+			work[column + 48] = dc
+			work[column + 56] = dc
+		} else {
+			const rotated = (s2 + s6) * c0
+			const even2 = rotated + s6 * c1
+			const even3 = rotated + s2 * c2
+			const even0 = (s0 + s4) * 4096
+			const even1 = (s0 - s4) * 4096
+			const shared = (s7 + s3 + s5 + s1) * c3
+			const p1 = shared + (s7 + s1) * c8
+			const p2 = shared + (s5 + s3) * c9
+			const p3 = (s7 + s3) * c10
+			const p4 = (s5 + s1) * c11
+			const x0 = even0 + even3 + 512
+			const x1 = even1 + even2 + 512
+			const x2 = even1 - even2 + 512
+			const x3 = even0 - even3 + 512
+			const t0 = s7 * c4 + p1 + p3
+			const t1 = s5 * c5 + p2 + p4
+			const t2 = s3 * c6 + p2 + p3
+			const t3 = s1 * c7 + p1 + p4
+			work[column] = Math.floor((x0 + t3) / 1024)
+			work[column + 8] = Math.floor((x1 + t2) / 1024)
+			work[column + 16] = Math.floor((x2 + t1) / 1024)
+			work[column + 24] = Math.floor((x3 + t0) / 1024)
+			work[column + 32] = Math.floor((x3 - t0) / 1024)
+			work[column + 40] = Math.floor((x2 - t1) / 1024)
+			work[column + 48] = Math.floor((x1 - t2) / 1024)
+			work[column + 56] = Math.floor((x0 - t3) / 1024)
 		}
-		const [x0, x1, x2, x3, t0, t1, t2, t3] = computeJPEGIDCTPass(s0, s1, s2, s3, s4, s5, s6, s7)
-		return [
-			Math.floor((x0 + 512 + t3) / 1024),
-			Math.floor((x1 + 512 + t2) / 1024),
-			Math.floor((x2 + 512 + t1) / 1024),
-			Math.floor((x3 + 512 + t0) / 1024),
-			Math.floor((x3 + 512 - t0) / 1024),
-			Math.floor((x2 + 512 - t1) / 1024),
-			Math.floor((x1 + 512 - t2) / 1024),
-			Math.floor((x0 + 512 - t3) / 1024),
-		] as const
-	})
+	}
 	const samples = new Uint8ClampedArray(64)
 	const bias = 65_536 + 128 * 131_072
 	for (let row = 0; row < 8; row += 1) {
 		const base = row * 8
-		const [x0, x1, x2, x3, t0, t1, t2, t3] = computeJPEGIDCTPass(
-			columns[0]?.[row] ?? 0,
-			columns[1]?.[row] ?? 0,
-			columns[2]?.[row] ?? 0,
-			columns[3]?.[row] ?? 0,
-			columns[4]?.[row] ?? 0,
-			columns[5]?.[row] ?? 0,
-			columns[6]?.[row] ?? 0,
-			columns[7]?.[row] ?? 0,
-		)
-		samples[base] = Math.floor((x0 + bias + t3) / 131_072)
-		samples[base + 1] = Math.floor((x1 + bias + t2) / 131_072)
-		samples[base + 2] = Math.floor((x2 + bias + t1) / 131_072)
-		samples[base + 3] = Math.floor((x3 + bias + t0) / 131_072)
-		samples[base + 4] = Math.floor((x3 + bias - t0) / 131_072)
-		samples[base + 5] = Math.floor((x2 + bias - t1) / 131_072)
-		samples[base + 6] = Math.floor((x1 + bias - t2) / 131_072)
-		samples[base + 7] = Math.floor((x0 + bias - t3) / 131_072)
+		const s0 = work[base] ?? 0
+		const s1 = work[base + 1] ?? 0
+		const s2 = work[base + 2] ?? 0
+		const s3 = work[base + 3] ?? 0
+		const s4 = work[base + 4] ?? 0
+		const s5 = work[base + 5] ?? 0
+		const s6 = work[base + 6] ?? 0
+		const s7 = work[base + 7] ?? 0
+		const rotated = (s2 + s6) * c0
+		const even2 = rotated + s6 * c1
+		const even3 = rotated + s2 * c2
+		const even0 = (s0 + s4) * 4096
+		const even1 = (s0 - s4) * 4096
+		const shared = (s7 + s3 + s5 + s1) * c3
+		const p1 = shared + (s7 + s1) * c8
+		const p2 = shared + (s5 + s3) * c9
+		const p3 = (s7 + s3) * c10
+		const p4 = (s5 + s1) * c11
+		const x0 = even0 + even3 + bias
+		const x1 = even1 + even2 + bias
+		const x2 = even1 - even2 + bias
+		const x3 = even0 - even3 + bias
+		const t0 = s7 * c4 + p1 + p3
+		const t1 = s5 * c5 + p2 + p4
+		const t2 = s3 * c6 + p2 + p3
+		const t3 = s1 * c7 + p1 + p4
+		samples[base] = Math.floor((x0 + t3) / 131_072)
+		samples[base + 1] = Math.floor((x1 + t2) / 131_072)
+		samples[base + 2] = Math.floor((x2 + t1) / 131_072)
+		samples[base + 3] = Math.floor((x3 + t0) / 131_072)
+		samples[base + 4] = Math.floor((x3 - t0) / 131_072)
+		samples[base + 5] = Math.floor((x2 - t1) / 131_072)
+		samples[base + 6] = Math.floor((x1 - t2) / 131_072)
+		samples[base + 7] = Math.floor((x0 - t3) / 131_072)
 	}
 	return new Uint8Array(samples.buffer)
 }
@@ -1636,11 +1944,13 @@ export function computeResampleValue(
 	offset: number,
 	count: number,
 ): number {
-	let total = 2 ** (RESAMPLE_PRECISION - 1)
+	const prec = RESAMPLE_PRECISION
+	let total = 1 << (prec - 1)
 	for (let index = 0; index < count; index += 1) {
 		total += (samples[start + index * step] ?? 0) * (weights[offset + index] ?? 0)
 	}
-	return Math.min(255, Math.max(0, total >> RESAMPLE_PRECISION))
+	const shifted = total >> prec
+	return shifted < 0 ? 0 : shifted > 255 ? 255 : shifted
 }
 
 /**
@@ -1679,41 +1989,162 @@ export function resizeRasterBicubic(
 			{ code: 'LIMIT', context: { width, height, limit: RESAMPLE_LIMIT } },
 		)
 	}
-	const horizontalSamples = new Uint8Array(width * raster.height * 3)
-	if (width === raster.width) {
-		horizontalSamples.set(raster.samples)
-	} else {
-		const xKernel = computeBicubicWeights(raster.width, width)
-		for (let index = 0; index < horizontalSamples.length; index += 1) {
-			const channel = index % 3
-			const pixel = (index - channel) / 3
-			const column = pixel % width
-			const row = (pixel - column) / width
-			horizontalSamples[index] = computeResampleValue(
-				raster.samples,
-				(row * raster.width + (xKernel.bounds[column * 2] ?? 0)) * 3 + channel,
-				3,
-				xKernel.weights,
-				column * xKernel.size,
-				xKernel.bounds[column * 2 + 1] ?? 0,
-			)
-		}
-	}
-	if (height === raster.height) return { width, height, samples: horizontalSamples }
-	const yKernel = computeBicubicWeights(raster.height, height)
-	const stride = width * 3
-	const out = new Uint8Array(stride * height)
-	for (let index = 0; index < out.length; index += 1) {
-		const element = index % stride
-		const row = (index - element) / stride
-		out[index] = computeResampleValue(
-			horizontalSamples,
-			(yKernel.bounds[row * 2] ?? 0) * stride + element,
-			stride,
-			yKernel.weights,
-			row * yKernel.size,
-			yKernel.bounds[row * 2 + 1] ?? 0,
+	const targetBytes = width * height * 3
+	if (!Number.isSafeInteger(targetBytes) || targetBytes > PNG_SAMPLE_LIMIT) {
+		throw new ImageError(
+			`Target resize output (${width}x${height}, ${targetBytes} bytes) exceeds PNG_SAMPLE_LIMIT (${PNG_SAMPLE_LIMIT}).`,
+			{ code: 'LIMIT', context: { width, height, bytes: targetBytes, limit: PNG_SAMPLE_LIMIT } },
 		)
+	}
+	const prec = RESAMPLE_PRECISION
+	const half = 1 << (prec - 1)
+	const srcSamples = raster.samples
+	const srcWidth = raster.width
+	const srcHeight = raster.height
+	const srcStride = srcWidth * 3
+	const dstStride = width * 3
+	const out = new Uint8Array(targetBytes)
+
+	if (height === srcHeight) {
+		const xKernel = computeBicubicWeights(srcWidth, width)
+		const xBounds = xKernel.bounds
+		const xWeights = xKernel.weights
+		const xSize = xKernel.size
+		for (let row = 0; row < height; row += 1) {
+			const srcRowBase = row * srcStride
+			const dstRowBase = row * dstStride
+			for (let col = 0; col < width; col += 1) {
+				const firstX = xBounds[col * 2] ?? 0
+				const countX = xBounds[col * 2 + 1] ?? 0
+				const wBase = col * xSize
+				const srcBase = srcRowBase + firstX * 3
+				let sumR = half
+				let sumG = half
+				let sumB = half
+				for (let tap = 0; tap < countX; tap += 1) {
+					const weight = xWeights[wBase + tap] ?? 0
+					const s = srcBase + tap * 3
+					sumR += (srcSamples[s] ?? 0) * weight
+					sumG += (srcSamples[s + 1] ?? 0) * weight
+					sumB += (srcSamples[s + 2] ?? 0) * weight
+				}
+				const dst = dstRowBase + col * 3
+				const r = sumR >> prec
+				const g = sumG >> prec
+				const b = sumB >> prec
+				out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+				out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+				out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+			}
+		}
+		return { width, height, samples: out }
+	}
+
+	if (width === srcWidth) {
+		const yKernel = computeBicubicWeights(srcHeight, height)
+		const yBounds = yKernel.bounds
+		const yWeights = yKernel.weights
+		const ySize = yKernel.size
+		for (let row = 0; row < height; row += 1) {
+			const firstY = yBounds[row * 2] ?? 0
+			const countY = yBounds[row * 2 + 1] ?? 0
+			const wBase = row * ySize
+			const dstRowBase = row * dstStride
+			for (let col = 0; col < width; col += 1) {
+				const colOff = col * 3
+				let sumR = half
+				let sumG = half
+				let sumB = half
+				for (let tap = 0; tap < countY; tap += 1) {
+					const weight = yWeights[wBase + tap] ?? 0
+					const s = (firstY + tap) * srcStride + colOff
+					sumR += (srcSamples[s] ?? 0) * weight
+					sumG += (srcSamples[s + 1] ?? 0) * weight
+					sumB += (srcSamples[s + 2] ?? 0) * weight
+				}
+				const dst = dstRowBase + colOff
+				const r = sumR >> prec
+				const g = sumG >> prec
+				const b = sumB >> prec
+				out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+				out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+				out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+			}
+		}
+		return { width, height, samples: out }
+	}
+
+	const xKernel = computeBicubicWeights(srcWidth, width)
+	const yKernel = computeBicubicWeights(srcHeight, height)
+	const xBounds = xKernel.bounds
+	const xWeights = xKernel.weights
+	const xSize = xKernel.size
+	const yBounds = yKernel.bounds
+	const yWeights = yKernel.weights
+	const ySize = yKernel.size
+	const ringSlots = Math.min(srcHeight, ySize)
+	const ring = new Uint8Array(ringSlots * dstStride)
+	const slotRow = new Int32Array(ringSlots).fill(-1)
+	const tapOffsets = new Int32Array(ySize)
+
+	for (let row = 0; row < height; row += 1) {
+		const firstY = yBounds[row * 2] ?? 0
+		const countY = yBounds[row * 2 + 1] ?? 0
+		const wBaseY = row * ySize
+		for (let tap = 0; tap < countY; tap += 1) {
+			const srcY = firstY + tap
+			const slot = srcY % ringSlots
+			const ringRowBase = slot * dstStride
+			tapOffsets[tap] = ringRowBase
+			if (slotRow[slot] !== srcY) {
+				slotRow[slot] = srcY
+				const srcRowBase = srcY * srcStride
+				for (let col = 0; col < width; col += 1) {
+					const firstX = xBounds[col * 2] ?? 0
+					const countX = xBounds[col * 2 + 1] ?? 0
+					const wBaseX = col * xSize
+					const srcBase = srcRowBase + firstX * 3
+					let sumR = half
+					let sumG = half
+					let sumB = half
+					for (let xt = 0; xt < countX; xt += 1) {
+						const weight = xWeights[wBaseX + xt] ?? 0
+						const s = srcBase + xt * 3
+						sumR += (srcSamples[s] ?? 0) * weight
+						sumG += (srcSamples[s + 1] ?? 0) * weight
+						sumB += (srcSamples[s + 2] ?? 0) * weight
+					}
+					const dst = ringRowBase + col * 3
+					const r = sumR >> prec
+					const g = sumG >> prec
+					const b = sumB >> prec
+					ring[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+					ring[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+					ring[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+				}
+			}
+		}
+		const dstRowBase = row * dstStride
+		for (let col = 0; col < width; col += 1) {
+			const colOff = col * 3
+			let sumR = half
+			let sumG = half
+			let sumB = half
+			for (let tap = 0; tap < countY; tap += 1) {
+				const weight = yWeights[wBaseY + tap] ?? 0
+				const s = (tapOffsets[tap] ?? 0) + colOff
+				sumR += (ring[s] ?? 0) * weight
+				sumG += (ring[s + 1] ?? 0) * weight
+				sumB += (ring[s + 2] ?? 0) * weight
+			}
+			const dst = dstRowBase + colOff
+			const r = sumR >> prec
+			const g = sumG >> prec
+			const b = sumB >> prec
+			out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+			out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+			out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+		}
 	}
 	return { width, height, samples: out }
 }
@@ -1754,37 +2185,121 @@ export function resizeRasterArea(
 			{ code: 'LIMIT', context: { width, height, limit: RESAMPLE_LIMIT } },
 		)
 	}
-	const scaleX = raster.width / width
-	const scaleY = raster.height / height
-	const output = new Uint8Array(width * height * 3)
-	for (let index = 0; index < output.length; index += 1) {
-		const channel = index % 3
-		const pixel = (index - channel) / 3
-		const dstX = pixel % width
-		const dstY = (pixel - dstX) / width
+	const targetBytes = width * height * 3
+	if (!Number.isSafeInteger(targetBytes) || targetBytes > PNG_SAMPLE_LIMIT) {
+		throw new ImageError(
+			`Target resize output (${width}x${height}, ${targetBytes} bytes) exceeds PNG_SAMPLE_LIMIT (${PNG_SAMPLE_LIMIT}).`,
+			{ code: 'LIMIT', context: { width, height, bytes: targetBytes, limit: PNG_SAMPLE_LIMIT } },
+		)
+	}
+	const srcSamples = raster.samples
+	const srcWidth = raster.width
+	const srcHeight = raster.height
+	const srcStride = srcWidth * 3
+	const dstStride = width * 3
+	const scaleX = srcWidth / width
+	const scaleY = srcHeight / height
+	const maxTapsX = Math.ceil(scaleX) + 2
+	const xStart = new Int32Array(width)
+	const xCount = new Int32Array(width)
+	const xWeights = new Int32Array(width * maxTapsX)
+	const prec = RESAMPLE_PRECISION
+	const scaleFixed = 1 << prec
+	const half = 1 << (prec - 1)
+	for (let dstX = 0; dstX < width; dstX += 1) {
 		const x0 = dstX * scaleX
 		const x1 = (dstX + 1) * scaleX
+		const first = Math.max(0, Math.floor(x0))
+		const last = Math.min(srcWidth - 1, Math.floor(Math.max(x0, x1 - 1e-12)))
+		const count = last - first + 1
+		xStart[dstX] = first
+		xCount[dstX] = count
+		let sumW = 0
+		for (let tap = 0; tap < count; tap += 1) {
+			const sx = first + tap
+			const overlap = Math.min(sx + 1, x1) - Math.max(sx, x0)
+			sumW += overlap > 0 ? overlap : 1
+		}
+		const wBase = dstX * maxTapsX
+		for (let tap = 0; tap < count; tap += 1) {
+			const sx = first + tap
+			const overlap = Math.min(sx + 1, x1) - Math.max(sx, x0)
+			const w = (overlap > 0 ? overlap : 1) / sumW
+			xWeights[wBase + tap] = Math.round(w * scaleFixed)
+		}
+	}
+
+	const maxTapsY = Math.ceil(scaleY) + 2
+	const ringSlots = Math.min(srcHeight, maxTapsY)
+	const ring = new Float64Array(ringSlots * dstStride)
+	const slotRow = new Int32Array(ringSlots).fill(-1)
+	const tapOffsets = new Int32Array(maxTapsY)
+	const tapWeightsY = new Float64Array(maxTapsY)
+	const output = new Uint8Array(targetBytes)
+
+	for (let dstY = 0; dstY < height; dstY += 1) {
 		const y0 = dstY * scaleY
 		const y1 = (dstY + 1) * scaleY
-		const startX = Math.max(0, Math.floor(x0))
-		const endX = Math.min(raster.width - 1, Math.floor(Math.max(x0, x1 - 1e-12)))
-		const startY = Math.max(0, Math.floor(y0))
-		const endY = Math.min(raster.height - 1, Math.floor(Math.max(y0, y1 - 1e-12)))
-		let weighted = 0
-		let area = 0
-		for (let srcY = startY; srcY <= endY; srcY += 1) {
-			const overlapY = Math.min(srcY + 1, y1) - Math.max(srcY, y0)
-			const wy = overlapY > 0 ? overlapY : 1
-			const rowOffset = srcY * raster.width * 3 + channel
-			for (let srcX = startX; srcX <= endX; srcX += 1) {
-				const overlapX = Math.min(srcX + 1, x1) - Math.max(srcX, x0)
-				const wx = overlapX > 0 ? overlapX : 1
-				const weight = wx * wy
-				weighted += (raster.samples[rowOffset + srcX * 3] ?? 0) * weight
-				area += weight
+		const firstY = Math.max(0, Math.floor(y0))
+		const lastY = Math.min(srcHeight - 1, Math.floor(Math.max(y0, y1 - 1e-12)))
+		const countY = lastY - firstY + 1
+		let sumWY = 0
+		for (let tap = 0; tap < countY; tap += 1) {
+			const sy = firstY + tap
+			const overlap = Math.min(sy + 1, y1) - Math.max(sy, y0)
+			const wy = overlap > 0 ? overlap : 1
+			tapWeightsY[tap] = wy
+			sumWY += wy
+			const slot = sy % ringSlots
+			const ringRowBase = slot * dstStride
+			tapOffsets[tap] = ringRowBase
+			if (slotRow[slot] !== sy) {
+				slotRow[slot] = sy
+				const srcRowBase = sy * srcStride
+				for (let col = 0; col < width; col += 1) {
+					const firstX = xStart[col] ?? 0
+					const countX = xCount[col] ?? 0
+					const wBaseX = col * maxTapsX
+					const srcBase = srcRowBase + firstX * 3
+					let sumR = 0
+					let sumG = 0
+					let sumB = 0
+					for (let xt = 0; xt < countX; xt += 1) {
+						const weight = xWeights[wBaseX + xt] ?? 0
+						const s = srcBase + xt * 3
+						sumR += (srcSamples[s] ?? 0) * weight
+						sumG += (srcSamples[s + 1] ?? 0) * weight
+						sumB += (srcSamples[s + 2] ?? 0) * weight
+					}
+					const dst = ringRowBase + col * 3
+					ring[dst] = sumR
+					ring[dst + 1] = sumG
+					ring[dst + 2] = sumB
+				}
 			}
 		}
-		output[index] = area > 0 ? Math.min(255, Math.max(0, Math.round(weighted / area))) : 0
+		const invSumWY = 1 / sumWY
+		const dstRowBase = dstY * dstStride
+		for (let col = 0; col < width; col += 1) {
+			const colOff = col * 3
+			let sumR = half
+			let sumG = half
+			let sumB = half
+			for (let tap = 0; tap < countY; tap += 1) {
+				const wy = (tapWeightsY[tap] ?? 0) * invSumWY
+				const s = (tapOffsets[tap] ?? 0) + colOff
+				sumR += (ring[s] ?? 0) * wy
+				sumG += (ring[s + 1] ?? 0) * wy
+				sumB += (ring[s + 2] ?? 0) * wy
+			}
+			const dst = dstRowBase + colOff
+			const r = Math.floor(sumR / scaleFixed)
+			const g = Math.floor(sumG / scaleFixed)
+			const b = Math.floor(sumB / scaleFixed)
+			output[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+			output[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+			output[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+		}
 	}
 	return { width, height, samples: output }
 }
@@ -1910,28 +2425,94 @@ export function composeRasters(options: RasterComposeOptions): Raster<ArrayBuffe
 		}
 	}
 	const samples = new Uint8Array(rgbBytes)
-	for (let index = 0; index < rgbBytes; index += 1) {
-		const channel = index % 3
-		const pixel = (index - channel) / 3
-		const x = pixel % width
-		const y = (pixel - x) / width
-		let sample = background[channel] ?? 0
-		for (let layerIndex = layers.length - 1; layerIndex >= 0; layerIndex -= 1) {
-			const layer = layers[layerIndex]
-			if (
-				layer !== undefined &&
-				x >= layer.x &&
-				x < layer.x + layer.raster.width &&
-				y >= layer.y &&
-				y < layer.y + layer.raster.height
-			) {
-				const localX = x - layer.x
-				const localY = y - layer.y
-				sample = layer.raster.samples[(localY * layer.raster.width + localX) * 3 + channel] ?? 0
-				break
+	const [bgR, bgG, bgB] = background
+	const dstStride = width * 3
+	const hasBackground = bgR !== 0 || bgG !== 0 || bgB !== 0
+	const bgUniform = bgR === bgG && bgG === bgB
+	const bgRow =
+		hasBackground && !bgUniform
+			? Uint8Array.from({ length: dstStride }, (_, index) => {
+					const channel = index % 3
+					return channel === 0 ? bgR : channel === 1 ? bgG : bgB
+				})
+			: undefined
+	const clipped = layers.flatMap((layer) => {
+		const dstX0 = Math.max(0, layer.x)
+		const dstY0 = Math.max(0, layer.y)
+		const dstX1 = Math.min(width, layer.x + layer.raster.width)
+		const dstY1 = Math.min(height, layer.y + layer.raster.height)
+		if (dstX0 >= dstX1 || dstY0 >= dstY1) return []
+		return [
+			{
+				dstX0,
+				dstY0,
+				dstX1,
+				dstY1,
+				srcX0: dstX0 - layer.x,
+				srcY0: dstY0 - layer.y,
+				srcStride: layer.raster.width * 3,
+				srcSamples: layer.raster.samples,
+			},
+		]
+	})
+	if (clipped.length === 0) {
+		if (hasBackground) {
+			if (bgUniform) {
+				samples.fill(bgR)
+			} else if (bgRow !== undefined) {
+				for (let row = 0; row < height; row += 1) {
+					samples.set(bgRow, row * dstStride)
+				}
 			}
 		}
-		samples[index] = sample
+		return { width, height, samples }
+	}
+	const yCuts = [
+		...new Set([0, height, ...clipped.flatMap((item) => [item.dstY0, item.dstY1])]),
+	].toSorted((a, b) => a - b)
+	const bands = yCuts.slice(0, -1).map((bandY0, bandIndex) => {
+		const bandY1 = yCuts[bandIndex + 1] ?? height
+		const active = clipped.filter((item) => item.dstY0 <= bandY0 && item.dstY1 >= bandY1)
+		const xCuts = [
+			...new Set([0, width, ...active.flatMap((item) => [item.dstX0, item.dstX1])]),
+		].toSorted((a, b) => a - b)
+		const spans = xCuts.slice(0, -1).map((x0, spanIndex) => {
+			const x1 = xCuts[spanIndex + 1] ?? width
+			return {
+				x0,
+				x1,
+				layer: active.findLast((item) => item.dstX0 <= x0 && item.dstX1 >= x1),
+			}
+		})
+		return { bandY0, bandY1, spans }
+	})
+	for (let bandIndex = 0; bandIndex < bands.length; bandIndex += 1) {
+		const band = bands[bandIndex]
+		if (band === undefined) continue
+		const { bandY0, bandY1, spans } = band
+		const spanCount = spans.length
+		for (let row = bandY0; row < bandY1; row += 1) {
+			const dstRowBase = row * dstStride
+			for (let spanIndex = 0; spanIndex < spanCount; spanIndex += 1) {
+				const span = spans[spanIndex]
+				if (span === undefined) continue
+				const dstStart = dstRowBase + span.x0 * 3
+				const copyBytes = (span.x1 - span.x0) * 3
+				const layer = span.layer
+				if (layer !== undefined) {
+					const srcStart =
+						(layer.srcY0 + row - layer.dstY0) * layer.srcStride +
+						(layer.srcX0 + span.x0 - layer.dstX0) * 3
+					samples.set(layer.srcSamples.subarray(srcStart, srcStart + copyBytes), dstStart)
+				} else if (hasBackground) {
+					if (bgUniform) {
+						samples.fill(bgR, dstStart, dstStart + copyBytes)
+					} else if (bgRow !== undefined) {
+						samples.set(bgRow.subarray(span.x0 * 3, span.x1 * 3), dstStart)
+					}
+				}
+			}
+		}
 	}
 	return { width, height, samples }
 }

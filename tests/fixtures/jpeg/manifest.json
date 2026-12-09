@@ -1,5 +1,6 @@
 {
 	"fetched": "2026-11-28",
+	"decodedProvenance": "Baseline, restart, RGB, and CMYK digests match stb_image v2.32; all 9 progressive twin fixtures (progressive444, progressive422, progressive420, progressive440, progressive411, progressive410, separate, grayProgressive, grayBlocksProgressive) match their lossless baseline or interleaved twins bit-for-bit per ITU-T T.81 entropy bit draining.",
 	"files": [
 		{
 			"file": "baseline.jpg",
@@ -573,7 +574,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "0e84bc66e90b4b0280a490280c7537edf763e6479715189b177e2e44d3c6a920"
+			"decoded": "ca3370b1210feb874f750fd4f49f76545f746461285169f7fed0327a9c59aad7"
 		},
 		{
 			"file": "progressive422.jpg",
@@ -688,7 +689,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "b3a20e35d73e91f878c26bc2a77f5f37c773c383f35598a3f62440098284d766"
+			"decoded": "b91a229b0c74eb0a1b5ddde9871377ee5d190a7e558e5e4595537b6c83a683c3"
 		},
 		{
 			"file": "progressive420.jpg",
@@ -803,7 +804,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "80f6632d260e28161a60782c62676c45bf180865fd67034924353ad7d4cb2612"
+			"decoded": "22ca4a8ca803768bf0d56a5af3a07f54add382d08267eaa3deaa5e2c5300fea8"
 		},
 		{
 			"file": "progressive440.jpg",
@@ -918,7 +919,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "437f8ee1382a3f8b78d6b56450636d6184140f19cfd85e6fc463f63df7ade584"
+			"decoded": "3a1763aa3fd0203091ef3aadfcacc3852b06095ec9444577f27c79130b2bf52c"
 		},
 		{
 			"file": "progressive411.jpg",
@@ -1033,7 +1034,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "97f856995ad8d4b4abce5f64a57f5e07cf371aa3ad773fb4941a1b209d30dfdc"
+			"decoded": "eeb700a2ef0107f8d104242099a1f9e677be043a5e2a79c18a36e758626b762c"
 		},
 		{
 			"file": "progressive410.jpg",
@@ -1148,7 +1149,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "e299b72c3ceebcc8936233271cbd378118b9410e947862b7d3a65ad05ebaa671"
+			"decoded": "19b02bcd625d49f9e1e24d81f84e418eb425d2c19902cd7d46c24cab2a8526d0"
 		},
 		{
 			"file": "interleaved.jpg",
@@ -1410,7 +1411,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "8f3af38a0ce7704139694dee3a3d81da6ecfa49f2b6dacb179289498a530dcfc"
+			"decoded": "2e7ece19a428846bedeb2a2ee22362a57ed8f3bd1f1106152c262b7dd1f8bc7a"
 		},
 		{
 			"file": "gray.jpg",
@@ -1549,7 +1550,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "9fd7f1ce3517b934e18ad869c721d798d935ab9ca31e050510b333c3c3c52c27"
+			"decoded": "121a0d37ac6e16c9980c676a82166159c7f6077a2b8757a52c7ca32ac0e94754"
 		},
 		{
 			"file": "grayBlocks.jpg",
@@ -1655,7 +1656,7 @@
 					"low": 0
 				}
 			],
-			"decoded": "9fd7f1ce3517b934e18ad869c721d798d935ab9ca31e050510b333c3c3c52c27"
+			"decoded": "121a0d37ac6e16c9980c676a82166159c7f6077a2b8757a52c7ca32ac0e94754"
 		},
 		{
 			"file": "restart.jpg",

@@ -7,7 +7,11 @@ import {
 	isImageError,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildImageFixtureZipBomb, captureImageFixtureError } from '../../setup.js'
+import {
+	buildImageFixtureMultiBlockDeflate,
+	buildImageFixtureZipBomb,
+	captureImageFixtureError,
+} from '../../setup.js'
 import pngManifest from '../../fixtures/png/manifest.json' with { type: 'json' }
 
 describe('InflateDecoder', () => {
@@ -70,5 +74,20 @@ describe('InflateDecoder', () => {
 		const bad: Record<string, unknown> = { limit: 100, extra: true }
 		const optError = captureImageFixtureError(() => new InflateDecoder(new Uint8Array(0), bad))
 		expect(isImageError(optError) && optError.code === 'ARGUMENT').toBe(true)
+	})
+
+	it('inflates multi-block streams linearly without quadratic per-block buffer copies', () => {
+		const small = buildImageFixtureMultiBlockDeflate(512, 128)
+		const large = buildImageFixtureMultiBlockDeflate(4096, 128)
+		expect(new InflateDecoder(small).raw().length).toBe(512 * 128)
+		expect(new InflateDecoder(large).raw().length).toBe(4096 * 128)
+		const t0 = performance.now()
+		for (let i = 0; i < 4; i += 1) new InflateDecoder(small).raw()
+		const smallMs = Math.max(0.05, performance.now() - t0)
+		const t1 = performance.now()
+		for (let i = 0; i < 4; i += 1) new InflateDecoder(large).raw()
+		const largeMs = performance.now() - t1
+		// 8x blocks would scale ~64x under O(B^2); linear geometric growth stays well below 20x.
+		expect(largeMs / smallMs).toBeLessThan(20)
 	})
 })

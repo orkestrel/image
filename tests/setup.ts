@@ -438,3 +438,299 @@ export async function* yieldImageFixtureStrips(strips: readonly Raster[]): Async
 		yield strip
 	}
 }
+
+/**
+ * Builds a raw RFC 1951 deflate stream holding `blockCount` consecutive stored blocks of `blockSize` bytes.
+ *
+ * @param blockCount - Number of stored deflate blocks
+ * @param blockSize - Uncompressed byte size of each block
+ * @returns Raw multi-block deflate bytes
+ */
+export function buildImageFixtureMultiBlockDeflate(
+	blockCount: number,
+	blockSize: number,
+): Uint8Array<ArrayBuffer> {
+	const blockBytes = 5 + blockSize
+	const output = new Uint8Array(blockCount * blockBytes)
+	const nlen = blockSize ^ 0xffff
+	for (let block = 0; block < blockCount; block += 1) {
+		const offset = block * blockBytes
+		output[offset] = block === blockCount - 1 ? 1 : 0
+		output[offset + 1] = blockSize & 0xff
+		output[offset + 2] = (blockSize >>> 8) & 0xff
+		output[offset + 3] = nlen & 0xff
+		output[offset + 4] = (nlen >>> 8) & 0xff
+		output.fill((block + 1) & 0xff, offset + 5, offset + 5 + blockSize)
+	}
+	return output
+}
+
+/**
+ * Builds a valid 1x1 PNG preceded by `extraChunks` ancillary `tEXt` chunks for chunk-walk scaling checks.
+ *
+ * @param extraChunks - Count of ancillary `tEXt` chunks to insert before `IEND`
+ * @returns Valid PNG bytes
+ */
+export function buildImageFixtureManyChunkPNG(extraChunks: number): Uint8Array<ArrayBuffer> {
+	const base = buildImageFixturePNG({
+		width: 1,
+		height: 1,
+		depth: 8,
+		color: 2,
+		scanlines: Uint8Array.of(0, 10, 20, 30),
+	})
+	const iendOffset = base.length - 12
+	const textChunk = buildPNGChunk('tEXt', Uint8Array.of(65, 0, 66))
+	const total = base.length + extraChunks * textChunk.length
+	const output = new Uint8Array(total)
+	output.set(base.subarray(0, iendOffset), 0)
+	for (let index = 0; index < extraChunks; index += 1) {
+		output.set(textChunk, iendOffset + index * textChunk.length)
+	}
+	output.set(base.subarray(iendOffset), iendOffset + extraChunks * textChunk.length)
+	return output
+}
+
+/**
+ * Builds a valid 8x8 grayscale baseline JPEG with a 16-bit quantization table (`q[0] = 300`) and DC coefficient `200`.
+ *
+ * @remarks
+ * Because `200 * 300 = 60000` exceeds signed 16-bit range (`32767`), storing pre-dequantized values in
+ * `Int16Array` wraps negative and produces `0` instead of saturating to `255`.
+ *
+ * @returns Valid 8x8 grayscale JPEG bytes
+ */
+export function buildImageFixtureOverflowJPEG(): Uint8Array<ArrayBuffer> {
+	// 16-bit DQT (Pq=1, Tq=0): length = 2 + 1 + 128 = 131
+	const dqt = new Uint8Array(133)
+	dqt[0] = 0xff
+	dqt[1] = 0xdb
+	dqt[2] = 0x00
+	dqt[3] = 131
+	dqt[4] = 0x10
+	// q[0] = 300 (0x01, 0x2c), rest = 1
+	dqt[5] = 0x01
+	dqt[6] = 0x2c
+	for (let index = 1; index < 64; index += 1) {
+		dqt[5 + index * 2] = 0x00
+		dqt[5 + index * 2 + 1] = 0x01
+	}
+	// DC table 0: 1-bit code 0 -> symbol 8 (category 8, 8 extra bits, value 200 = 0b11001000)
+	const dhtDC = Uint8Array.of(
+		0xff,
+		0xc4,
+		0x00,
+		20,
+		0x00,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0x08,
+	)
+	// AC table 0: 1-bit code 0 -> symbol 0 (EOB)
+	const dhtAC = Uint8Array.of(
+		0xff,
+		0xc4,
+		0x00,
+		20,
+		0x10,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0x00,
+	)
+	const sof = Uint8Array.of(0xff, 0xc0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0)
+	const sos = Uint8Array.of(0xff, 0xda, 0x00, 8, 1, 1, 0x00, 0, 63, 0)
+	// Bits: 0 (DC sym 8), 11001000 (200), 0 (AC EOB), 111111 (pad) -> 0b01100100_00111111 = 0x64, 0x3f
+	const entropy = Uint8Array.of(0x64, 0x3f)
+	return joinImageFixtureBytes([
+		Uint8Array.of(0xff, 0xd8),
+		dqt,
+		dhtDC,
+		dhtAC,
+		sof,
+		sos,
+		entropy,
+		Uint8Array.of(0xff, 0xd9),
+	])
+}
+
+/**
+ * Builds a 24x8 grayscale progressive JPEG whose second scan is a 3-bit DC refinement directly before EOI.
+ *
+ * @remarks
+ * Prefetching hits `0xFF 0xD9` immediately on the 1-byte refinement scan so all three 1-bit refinement
+ * flags remain buffered while `ended` is already set.
+ *
+ * @returns Valid progressive JPEG bytes
+ */
+export function buildImageFixtureShortProgressiveJPEG(): Uint8Array<ArrayBuffer> {
+	const dqt = new Uint8Array(69)
+	dqt[0] = 0xff
+	dqt[1] = 0xdb
+	dqt[2] = 0x00
+	dqt[3] = 67
+	dqt[4] = 0x00
+	dqt.fill(1, 5, 69)
+	const dhtDC = Uint8Array.of(
+		0xff,
+		0xc4,
+		0x00,
+		20,
+		0x00,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0x00,
+	)
+	const sof = Uint8Array.of(0xff, 0xc2, 0x00, 11, 8, 0, 8, 0, 24, 1, 1, 0x11, 0)
+	// Scan 1: DC initial (Ss=0, Se=0, Ah=0, Al=4) with DC=0 for all 3 blocks (3 zero bits).
+	const sos1 = Uint8Array.of(0xff, 0xda, 0x00, 8, 1, 1, 0x00, 0, 0, 0x04)
+	const data1 = Uint8Array.of(0x00)
+	// Scan 2: DC refinement (Ss=0, Se=0, Ah=4, Al=3) setting bit 3 (+8) on all 3 blocks: 0b1110_0000 = 0xe0.
+	const sos2 = Uint8Array.of(0xff, 0xda, 0x00, 8, 1, 1, 0x00, 0, 0, 0x43)
+	const data2 = Uint8Array.of(0xe0)
+	return joinImageFixtureBytes([
+		Uint8Array.of(0xff, 0xd8),
+		dqt,
+		dhtDC,
+		sof,
+		sos1,
+		data1,
+		sos2,
+		data2,
+		Uint8Array.of(0xff, 0xd9),
+	])
+}
+
+/**
+ * Builds malformed JPEG fixtures exercising missing DQT, missing DC/AC DHT, or invalid SOS spectral bounds.
+ *
+ * @param defect - Which table or spectral constraint to violate
+ * @returns Malformed JPEG bytes expected to fail with `FORMAT`
+ */
+export function buildImageFixtureBadTableJPEG(
+	defect: 'dqt' | 'dc' | 'ac' | 'spectral',
+): Uint8Array<ArrayBuffer> {
+	const dqt = new Uint8Array(69)
+	dqt[0] = 0xff
+	dqt[1] = 0xdb
+	dqt[2] = 0x00
+	dqt[3] = 67
+	dqt[4] = 0x00
+	dqt.fill(1, 5, 69)
+	const dhtDC = Uint8Array.of(
+		0xff,
+		0xc4,
+		0x00,
+		20,
+		0x00,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0x00,
+	)
+	const dhtAC = Uint8Array.of(
+		0xff,
+		0xc4,
+		0x00,
+		20,
+		0x10,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0x00,
+	)
+	const sof = Uint8Array.of(
+		0xff,
+		defect === 'spectral' ? 0xc2 : 0xc0,
+		0x00,
+		11,
+		8,
+		0,
+		8,
+		0,
+		8,
+		1,
+		1,
+		0x11,
+		0,
+	)
+	// For 'spectral', progressive scan mixes DC and AC (Ss=0, Se=5).
+	const sos = Uint8Array.of(0xff, 0xda, 0x00, 8, 1, 1, 0x00, 0, defect === 'spectral' ? 5 : 63, 0)
+	return joinImageFixtureBytes([
+		Uint8Array.of(0xff, 0xd8),
+		...(defect === 'dqt' ? [] : [dqt]),
+		...(defect === 'dc' ? [] : [dhtDC]),
+		...(defect === 'ac' ? [] : [dhtAC]),
+		sof,
+		sos,
+		Uint8Array.of(0x00),
+		Uint8Array.of(0xff, 0xd9),
+	])
+}

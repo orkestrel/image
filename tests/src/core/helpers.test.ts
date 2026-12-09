@@ -189,9 +189,13 @@ describe('core image helpers', () => {
 			code: 'ABORT',
 		})
 
-		// Fail fast with FORMAT as soon as cumulative strip rows exceed declared height.
+		// Fail fast with ARGUMENT as soon as cumulative strip rows exceed declared height.
 		await expect(encodePNGStream(4, 3, [top, bottom])).rejects.toMatchObject({
-			code: 'FORMAT',
+			code: 'ARGUMENT',
+		})
+		// Fail consistently with ARGUMENT when strip rows fall short of declared height.
+		await expect(encodePNGStream(4, 5, [top, bottom])).rejects.toMatchObject({
+			code: 'ARGUMENT',
 		})
 	})
 
@@ -258,5 +262,86 @@ describe('core image helpers', () => {
 			layers: [{ raster: tile, x: 1, y: 0 }],
 		})
 		expect(composed.samples).toStrictEqual(Uint8Array.of(200, 200, 200, 10, 20, 30))
+	})
+
+	it('enforces PNG_SAMPLE_LIMIT in resamplers and preserves rolling bicubic, area, CRC-32, Adler-32, and compose fidelity', () => {
+		const tiny = buildImageFixtureRaster(1, 1)
+		const bicubicLimit = captureImageFixtureError(() => resizeRasterBicubic(tiny, 65_536, 65_536))
+		expect(isImageError(bicubicLimit) && bicubicLimit.code === 'LIMIT').toBe(true)
+		const areaLimit = captureImageFixtureError(() => resizeRasterArea(tiny, 65_536, 65_536))
+		expect(isImageError(areaLimit) && areaLimit.code === 'LIMIT').toBe(true)
+
+		// Exercise rolling ring buffer across odd/prime row heights 1..17 and tall-to-wide resizes.
+		for (let h = 1; h <= 17; h += 4) {
+			const src = buildImageFixtureRaster(13, h)
+			const resized = resizeRasterBicubic(src, 9, Math.max(1, Math.floor(h / 2) + 1))
+			expect(resized.samples.length).toBe(resized.width * resized.height * 3)
+			const areaResized = resizeRasterArea(src, 7, Math.max(1, Math.floor(h / 2) + 1))
+			expect(areaResized.samples.length).toBe(areaResized.width * areaResized.height * 3)
+		}
+		const tall = buildImageFixtureRaster(16, 128)
+		const wide = resizeRasterBicubic(tall, 64, 16)
+		expect(wide.width).toBe(64)
+		expect(wide.height).toBe(16)
+		expect(wide.samples.length).toBe(64 * 16 * 3)
+
+		// Uniform color must stay exact through both bicubic and area resampling.
+		const solid = {
+			width: 12,
+			height: 12,
+			samples: Uint8Array.from({ length: 12 * 12 * 3 }, (_, i) =>
+				i % 3 === 0 ? 42 : i % 3 === 1 ? 128 : 210,
+			),
+		}
+		const solidBicubic = resizeRasterBicubic(solid, 5, 7)
+		const solidArea = resizeRasterArea(solid, 5, 7)
+		for (let p = 0; p < 35; p += 1) {
+			expect(solidBicubic.samples.subarray(p * 3, p * 3 + 3)).toStrictEqual(
+				Uint8Array.of(42, 128, 210),
+			)
+			expect(solidArea.samples.subarray(p * 3, p * 3 + 3)).toStrictEqual(
+				Uint8Array.of(42, 128, 210),
+			)
+		}
+
+		// Verify Slicing-by-4 CRC-32 matches incremental 1-byte seed across lengths > 128 and tail remainders 0..3.
+		for (const length of [0, 1, 127, 128, 129, 130, 131, 515]) {
+			const buf = Uint8Array.from({ length }, (_, i) => (i * 31 + 17) & 255)
+			const full = computeCRC32(buf)
+			const split = Math.floor(length / 2)
+			const inc = computeCRC32(buf.subarray(split), computeCRC32(buf.subarray(0, split)))
+			expect(full).toBe(inc)
+		}
+
+		// Verify Adler-32 across > 5552 bytes (NMAX boundary).
+		const largeAdler = new Uint8Array(6000).fill(0xff)
+		expect(computeAdler32(largeAdler)).toBe(0xa497_59ea)
+
+		// Verify composeRasters clipping at negative coordinates and multi-layer painter order.
+		const red = {
+			width: 2,
+			height: 2,
+			samples: Uint8Array.of(255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0),
+		}
+		const blue = {
+			width: 2,
+			height: 2,
+			samples: Uint8Array.of(0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255),
+		}
+		const sheet = composeRasters({
+			width: 3,
+			height: 2,
+			background: [10, 20, 30],
+			layers: [
+				{ raster: red, x: -1, y: 0 },
+				{ raster: blue, x: 2, y: 1 },
+			],
+		})
+		expect(sheet.samples.subarray(0, 9)).toStrictEqual(
+			Uint8Array.of(255, 0, 0, 10, 20, 30, 10, 20, 30),
+		)
+		expect(sheet.samples.subarray(9, 18)).toStrictEqual(
+			Uint8Array.of(255, 0, 0, 10, 20, 30, 0, 0, 255),
+		)
 	})
 })

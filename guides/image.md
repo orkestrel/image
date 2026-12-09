@@ -174,17 +174,18 @@ Canvas, `ImageData`, `ImageBitmap`, and native browser encoding routines exporte
 Native `node:zlib` checksum, inflate, deflate, PNG chunk, and local file routines exported from
 `@orkestrel/image/server`:
 
-| Name                  | Kind     | Signature                                                                        | Summary                                                                                                            |
-| --------------------- | -------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `computeNativeCRC32`  | function | `(bytes: Uint8Array, seed?: number) => number`                                   | Computes the unsigned 32-bit IEEE 802.3 CRC-32 checksum through `node:zlib` `crc32`.                               |
-| `inflateNative`       | function | `(bytes: Uint8Array, options?: NativeInflateOptions) => Uint8Array<ArrayBuffer>` | Inflates an RFC 1950 zlib byte stream synchronously through `node:zlib` `inflateSync`.                             |
-| `inflateNativeRaw`    | function | `(bytes: Uint8Array, options?: NativeInflateOptions) => Uint8Array<ArrayBuffer>` | Inflates an RFC 1951 raw deflate byte stream synchronously through `node:zlib` `inflateRawSync`.                   |
-| `deflateNative`       | function | `(bytes: Uint8Array, options?: NativeDeflateOptions) => Uint8Array<ArrayBuffer>` | Compresses a byte sequence into an RFC 1950 zlib stream synchronously through `node:zlib` `deflateSync`.           |
-| `deflateNativeRaw`    | function | `(bytes: Uint8Array, options?: NativeDeflateOptions) => Uint8Array<ArrayBuffer>` | Compresses a byte sequence into an RFC 1951 raw deflate stream synchronously through `node:zlib` `deflateRawSync`. |
-| `buildNativePNGChunk` | function | `(tag: string, body: Uint8Array) => Uint8Array<ArrayBuffer>`                     | Assembles one length-prefixed PNG chunk using native `node:zlib` CRC-32 calculation.                               |
-| `scanNativePNGChunks` | function | `(bytes: Uint8Array) => readonly PNGChunk[]`                                     | Walks every chunk of a PNG byte sequence, verifying framing, `IEND` termination, and native CRC-32 checksums.      |
-| `readImageFile`       | function | `(path: string, options?: ImageFileReadOptions) => Uint8Array<ArrayBuffer>`      | Reads an image file from disk using a descriptor-pinned size check before allocating the byte buffer.              |
-| `writeImageFile`      | function | `(path: string, bytes: Uint8Array) => void`                                      | Writes encoded image bytes to disk synchronously, raising `ImageError('WRITE')` on filesystem failure.             |
+| Name                  | Kind     | Signature                                                                               | Summary                                                                                                            |
+| --------------------- | -------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `computeNativeCRC32`  | function | `(bytes: Uint8Array, seed?: number) => number`                                          | Computes the unsigned 32-bit IEEE 802.3 CRC-32 checksum through `node:zlib` `crc32`.                               |
+| `inflateNative`       | function | `(bytes: Uint8Array, options?: NativeInflateOptions) => Uint8Array<ArrayBuffer>`        | Inflates an RFC 1950 zlib byte stream synchronously through `node:zlib` `inflateSync`.                             |
+| `inflateNativeRaw`    | function | `(bytes: Uint8Array, options?: NativeInflateOptions) => Uint8Array<ArrayBuffer>`        | Inflates an RFC 1951 raw deflate byte stream synchronously through `node:zlib` `inflateRawSync`.                   |
+| `deflateNative`       | function | `(bytes: Uint8Array, options?: NativeDeflateOptions) => Uint8Array<ArrayBuffer>`        | Compresses a byte sequence into an RFC 1950 zlib stream synchronously through `node:zlib` `deflateSync`.           |
+| `deflateNativeRaw`    | function | `(bytes: Uint8Array, options?: NativeDeflateOptions) => Uint8Array<ArrayBuffer>`        | Compresses a byte sequence into an RFC 1951 raw deflate stream synchronously through `node:zlib` `deflateRawSync`. |
+| `buildNativePNGChunk` | function | `(tag: string, body: Uint8Array) => Uint8Array<ArrayBuffer>`                            | Assembles one length-prefixed PNG chunk using native `node:zlib` CRC-32 calculation.                               |
+| `scanNativePNGChunks` | function | `(bytes: Uint8Array) => readonly PNGChunk[]`                                            | Walks every chunk of a PNG byte sequence, verifying framing, `IEND` termination, and native CRC-32 checksums.      |
+| `readDescriptorFull`  | function | `(descriptor: number, output: Uint8Array, size: number, chunkLimit?: number) => number` | Reads up to `size` bytes from an open file descriptor into `output` across short reads until filled or EOF.        |
+| `readImageFile`       | function | `(path: string, options?: ImageFileReadOptions) => Uint8Array<ArrayBuffer>`             | Reads an image file from disk using a descriptor-pinned size check before allocating the byte buffer.              |
+| `writeImageFile`      | function | `(path: string, bytes: Uint8Array) => void`                                             | Writes encoded image bytes to disk synchronously, raising `ImageError('WRITE')` on filesystem failure.             |
 
 ### Constants
 
@@ -483,6 +484,12 @@ nativeMulti.decode().height // 1
 writeImageFile(filePath, encoded)
 readImageFile(filePath, { limits: { bytes: 1024 } }).length === encoded.length // true
 ```
+
+## Limits and codec scope
+
+- **`ImageLimits.bytes` allocation stages:** `limits.bytes` caps each individual buffer a call reads or allocates across four stages: (1) encoded file or source length in `readImageFile` and `decodeBrowserBitmap`; (2) decoded RGB24 output (`width * height * 3`) in header inspection, `composeRasters`, and browser decode/resize; (3) concatenated compressed `IDAT` stream length in `readPNGFile`; and (4) inflated scanline byte length `need` in `PNGDecoder` and `NativePNGDecoder` (for 16-bit RGBA images, `need` exceeds `width * height * 3` and is refused when above `limits.bytes`), plus JPEG coefficient buffers capped at `2 * limits.bytes`.
+- **Non-strict PNG (`strict: false`) scope:** Non-strict decoding admits Apple `CgBI` raw-deflate streams without converting BGR channels or alpha premultiplication, matching `stb_image` 2.32 default output. Because non-strict inflation reads only the required scanline prefix, the trailing RFC 1950 Adler-32 checksum is not verified on that path.
+- **EXIF orientation boundary:** `JPEGDecoder` outputs pixels in the raw coded JPEG frame orientation. EXIF `APP1` orientation metadata is outside the scope of this package and is not parsed or applied.
 
 ## Tests
 

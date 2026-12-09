@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { decodeBase64 } from '@orkestrel/codec'
 import { createScratch } from '@orkestrel/test/server'
@@ -29,6 +29,7 @@ import {
 	NativePNGDecoder,
 	NativePNGEncoder,
 	NativeRasterDecoder,
+	readDescriptorFull,
 	readImageFile,
 	scanNativePNGChunks,
 	writeImageFile,
@@ -38,6 +39,7 @@ import {
 	buildImageFixtureCgBIPNG,
 	buildImageFixtureGIF,
 	buildImageFixtureJPEG,
+	buildImageFixturePNG,
 	buildImageFixtureRaster,
 	buildImageFixtureZipBomb,
 	captureImageFixtureError,
@@ -88,6 +90,11 @@ describe('src server image surface', () => {
 			inflateNative(Uint8Array.of(0x78, 0x9c, 0xff, 0xff)),
 		)
 		expect(isImageError(corruptError) && corruptError.code === 'FORMAT').toBe(true)
+
+		const badCRCArg = captureImageFixtureError(() =>
+			Reflect.apply(computeNativeCRC32, undefined, ['not bytes']),
+		)
+		expect(isImageError(badCRCArg) && badCRCArg.code === 'ARGUMENT').toBe(true)
 	})
 
 	it('encodes and decodes PNGs and multi-format rasters natively on Node', () => {
@@ -167,8 +174,73 @@ describe('src server image surface', () => {
 				writeImageFile(join(scratch.path, 'missing-dir', 'out.png'), png),
 			)
 			expect(isImageError(writeError) && writeError.code === 'WRITE').toBe(true)
+
+			// Preserve context.size on LIMIT for downstream capture invariants.
+			expect(isImageError(limitError) && limitError.context?.size === png.length).toBe(true)
+
+			// Exercise multi-chunk short reads and early EOF through readDescriptorFull on a real fd.
+			const fd = openSync(file, 'r')
+			try {
+				const assembled = new Uint8Array(png.length)
+				const readTotal = readDescriptorFull(
+					fd,
+					assembled,
+					png.length,
+					Math.max(1, Math.floor(png.length / 3)),
+				)
+				expect(readTotal).toBe(png.length)
+				expect(assembled).toStrictEqual(png)
+
+				const oversize = new Uint8Array(png.length + 16)
+				expect(readDescriptorFull(fd, oversize, png.length + 16)).toBe(png.length)
+			} finally {
+				closeSync(fd)
+			}
 		} finally {
 			scratch.destroy()
 		}
+	})
+
+	it('bounds NativePNGDecoder zip bombs in strict mode with checksum true and false', () => {
+		const bombPNG = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 8,
+			color: 2,
+			scanlines: Uint8Array.of(0, 1, 2, 3),
+			trailingInflated: new Uint8Array(65_536),
+		})
+		for (const checksum of [true, false]) {
+			const error = captureImageFixtureError(() =>
+				new NativePNGDecoder(bombPNG, { strict: true, checksum }).decode(),
+			)
+			expect(isImageError(error) && error.code === 'FORMAT').toBe(true)
+			expect(
+				isImageError(error) &&
+					isImageError(error.cause) &&
+					error.cause.code === 'LIMIT' &&
+					error.cause.context?.limit === 4,
+			).toBe(true)
+		}
+
+		// Strict checksum: false routes through native raw inflate, validating 2-byte RFC 1950 header and ignoring bad Adler-32.
+		const validPNG = new NativePNGEncoder(buildImageFixtureRaster(4, 4)).encode()
+		const chunks = scanNativePNGChunks(validPNG)
+		const idat = chunks.find((c) => c.tag === 'IDAT')
+		expect(idat).toBeDefined()
+		if (idat === undefined) throw new Error('Expected IDAT chunk in NativePNGEncoder output.')
+		const adlerLast = idat.offset + idat.length - 1
+		const badAdler = Uint8Array.from(validPNG, (byte, index) =>
+			index === adlerLast ? byte ^ 1 : byte,
+		)
+		expect(new NativePNGDecoder(badAdler, { strict: true, checksum: false }).decode().width).toBe(4)
+
+		const badZlibHeader = Uint8Array.from(validPNG, (byte, index) =>
+			index === idat.offset ? 0x00 : byte,
+		)
+		const headerError = captureImageFixtureError(() =>
+			new NativePNGDecoder(badZlibHeader, { strict: true, checksum: false }).decode(),
+		)
+		expect(isImageError(headerError) && headerError.code === 'FORMAT').toBe(true)
 	})
 })

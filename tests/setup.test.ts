@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+	buildImageFixtureBadTableJPEG,
 	buildImageFixtureCgBIPNG,
 	buildImageFixtureGIF,
 	buildImageFixtureJPEG,
+	buildImageFixtureManyChunkPNG,
+	buildImageFixtureMultiBlockDeflate,
+	buildImageFixtureOverflowJPEG,
 	buildImageFixturePNG,
 	buildImageFixtureRaster,
 	buildImageFixtureRawChunk,
+	buildImageFixtureShortProgressiveJPEG,
 	buildImageFixtureWebP,
 	buildImageFixtureZipBomb,
 	captureImageFixtureError,
@@ -41,6 +46,15 @@ describe('image test fixtures', () => {
 			Uint8Array.of(1, 2),
 		)
 		expect(buildImageFixtureZipBomb(4096).length).toBeLessThan(128)
+		expect(buildImageFixtureMultiBlockDeflate(4, 8).length).toBe(4 * (5 + 8))
+		expect(buildImageFixtureManyChunkPNG(3).length).toBeGreaterThan(60)
+		expect(buildImageFixtureOverflowJPEG().subarray(0, 2)).toStrictEqual(Uint8Array.of(0xff, 0xd8))
+		expect(buildImageFixtureShortProgressiveJPEG().subarray(0, 2)).toStrictEqual(
+			Uint8Array.of(0xff, 0xd8),
+		)
+		expect(buildImageFixtureBadTableJPEG('dqt').subarray(0, 2)).toStrictEqual(
+			Uint8Array.of(0xff, 0xd8),
+		)
 		expect(captureImageFixtureError(() => 1)).toBeUndefined()
 		expect(
 			captureImageFixtureError(() => {

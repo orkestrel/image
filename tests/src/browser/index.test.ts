@@ -133,4 +133,42 @@ describe('src browser image surface', () => {
 		)
 		expect(isImageError(limitError) && limitError.code === 'LIMIT').toBe(true)
 	})
+
+	it('refuses oversized PNG headers before bitmap decode and fast-paths opaque and transparent alpha', async () => {
+		const raster = buildImageFixtureRaster(16, 16)
+		const pngBytes = new PNGEncoder(raster).encode()
+		// Corrupt the IDAT payload after IHDR so createImageBitmap would fail with FORMAT if header limits did not run first.
+		const corruptedAfterIHDR = Uint8Array.from(pngBytes, (byte, index) =>
+			index >= 41 ? 0xff : byte,
+		)
+		await expect(
+			decodeBrowserBitmap(corruptedAfterIHDR, { limits: { side: 8 } }),
+		).rejects.toSatisfy((error: unknown) => isImageError(error) && error.code === 'LIMIT')
+		await expect(
+			decodeBrowserBitmap(new Blob([corruptedAfterIHDR], { type: 'image/png' }), {
+				limits: { side: 8 },
+			}),
+		).rejects.toSatisfy((error: unknown) => isImageError(error) && error.code === 'LIMIT')
+
+		const aborted = new AbortController()
+		aborted.abort('pre-alloc')
+		await expect(encodeBrowserPNG(raster, aborted.signal)).rejects.toSatisfy(
+			(error: unknown) => isImageError(error) && error.code === 'ABORT',
+		)
+		await expect(encodeBrowserJPEG(raster, 0.9, aborted.signal)).rejects.toSatisfy(
+			(error: unknown) => isImageError(error) && error.code === 'ABORT',
+		)
+		await expect(encodeBrowserWebP(raster, 0.85, aborted.signal)).rejects.toSatisfy(
+			(error: unknown) => isImageError(error) && error.code === 'ABORT',
+		)
+
+		// Verify alpha=255 (opaque), alpha=0 (transparent), and alpha=128 (translucent) compositing.
+		const mixed = new ImageData(
+			Uint8ClampedArray.of(10, 20, 30, 255, 99, 88, 77, 0, 200, 100, 0, 128),
+			3,
+			1,
+		)
+		const out = imageDataToRaster(mixed, [40, 50, 200])
+		expect(out.samples).toStrictEqual(Uint8Array.of(10, 20, 30, 40, 50, 200, 120, 75, 100))
+	})
 })

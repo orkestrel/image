@@ -1,6 +1,5 @@
 import type {
 	ImageLimits,
-	JPEGBits,
 	JPEGColorFallback,
 	JPEGComponent,
 	JPEGDecoderInterface,
@@ -24,6 +23,7 @@ import {
 import {
 	JPEG_ARITHMETIC,
 	JPEG_FAST_BITS,
+	JPEG_IDCT,
 	JPEG_LOSSLESS,
 	JPEG_MARKERS,
 	JPEG_SAMPLE_LIMIT,
@@ -32,7 +32,7 @@ import {
 	JPEG_ZIGZAG,
 } from './constants.js'
 import { ImageError } from './errors.js'
-import { computeJPEGIDCT, readJPEGHeader } from './helpers.js'
+import { readJPEGHeader } from './helpers.js'
 import { isJPEGColorFallback } from './validators.js'
 
 /**
@@ -45,6 +45,10 @@ import { isJPEGColorFallback } from './validators.js'
  * ```
  */
 export class JPEGDecoder implements JPEGDecoderInterface {
+	static readonly #zigzag: Uint8Array = Uint8Array.from(JPEG_ZIGZAG)
+	static readonly #inverseZigzag: Uint8Array = JPEGDecoder.#buildInverseZigzag()
+	static readonly #fastBits: number = JPEG_FAST_BITS
+
 	readonly #bytes: Uint8Array
 	readonly #complete: boolean
 	readonly #fallback: JPEGColorFallback | undefined
@@ -110,18 +114,145 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		const bytes = this.#bytes
 		const [frame, tables, offset] = this.#parseHeader(bytes)
 		const [coefficients, finalTables] = this.#decodeScans(bytes, frame, tables, offset)
-		const unitQuantizer = new Uint16Array(64).fill(1)
+		const idctWork = new Float64Array(64)
 		const planes = frame.components.map((component, index) => {
 			const stored = coefficients[index] ?? new Int16Array(0)
 			const quantizer = finalTables.quantizers[component.quantizer]
-			const dequantized = frame.progressive ? this.#dequantize(stored, quantizer) : stored
-			return this.#computePlane(component, dequantized, unitQuantizer)
+			if (quantizer === undefined) {
+				throw new ImageError(
+					`JPEG component ${component.id} references missing quantization table ${component.quantizer}.`,
+					{ code: 'FORMAT', context: { component: component.id, quantizer: component.quantizer } },
+				)
+			}
+			return this.#computePlane(component, stored, quantizer, idctWork)
 		})
-		const samples = new Uint8Array(frame.width * frame.height * 3)
-		for (let row = 0; row < frame.height; row += 1) {
-			samples.set(this.#computeRow(frame, planes, finalTables, row), row * frame.width * 3)
+		const width = frame.width
+		const height = frame.height
+		const compCount = frame.components.length
+		const samples = new Uint8Array(width * height * 3)
+		const rowScratch = frame.components.map((component) => {
+			const horizontal = frame.horizontal / component.horizontal
+			const scaledWidth = Math.floor((width + horizontal - 1) / horizontal) * horizontal
+			return new Uint8Array(Math.max(width, scaledWidth))
+		})
+		const namedRGB =
+			compCount === 3 &&
+			frame.components.every((component, index) => component.id === JPEG_TAGS.rgb[index])
+		const isRGB =
+			compCount === 3 && (namedRGB || (finalTables.transform === 0 && !finalTables.jfif))
+		const isCMYK =
+			compCount === 4 &&
+			(finalTables.transform === 0 ||
+				(finalTables.transform === undefined && this.#fallback === 'cmyk'))
+		const isYCCK = compCount === 4 && finalTables.transform === 2
+		const ycbcrRed = JPEG_YCBCR.red
+		const ycbcrGreen = JPEG_YCBCR.green
+		const ycbcrBlue = JPEG_YCBCR.blue
+		const ycbcrMixed = JPEG_YCBCR.mixed
+
+		for (let row = 0; row < height; row += 1) {
+			for (let c = 0; c < compCount; c += 1) {
+				const component = frame.components[c]
+				const plane = planes[c]
+				const scratch = rowScratch[c]
+				if (component === undefined || plane === undefined || scratch === undefined) continue
+				const horizontal = frame.horizontal / component.horizontal
+				const vertical = frame.vertical / component.vertical
+				const [near, far] = this.#computeChromaRows(row, vertical, component.height)
+				const srcWidth = Math.floor((width + horizontal - 1) / horizontal)
+				this.#resampleChromaInto(
+					plane,
+					near * component.stride,
+					far * component.stride,
+					srcWidth,
+					horizontal,
+					vertical,
+					scratch,
+				)
+			}
+			const dstRow = row * width * 3
+			const c0 = rowScratch[0]
+			if (c0 === undefined) continue
+			if (compCount === 1) {
+				for (let x = 0; x < width; x += 1) {
+					const v = c0[x] ?? 0
+					const dst = dstRow + x * 3
+					samples[dst] = v
+					samples[dst + 1] = v
+					samples[dst + 2] = v
+				}
+			} else if (isRGB) {
+				const c1 = rowScratch[1] ?? c0
+				const c2 = rowScratch[2] ?? c0
+				for (let x = 0; x < width; x += 1) {
+					const dst = dstRow + x * 3
+					samples[dst] = c0[x] ?? 0
+					samples[dst + 1] = c1[x] ?? 0
+					samples[dst + 2] = c2[x] ?? 0
+				}
+			} else if (isCMYK) {
+				const c1 = rowScratch[1] ?? c0
+				const c2 = rowScratch[2] ?? c0
+				const c3 = rowScratch[3] ?? c0
+				for (let x = 0; x < width; x += 1) {
+					const k = c3[x] ?? 0
+					const dst = dstRow + x * 3
+					const p0 = (c0[x] ?? 0) * k + 128
+					const p1 = (c1[x] ?? 0) * k + 128
+					const p2 = (c2[x] ?? 0) * k + 128
+					samples[dst] = (p0 + (p0 >> 8)) >> 8
+					samples[dst + 1] = (p1 + (p1 >> 8)) >> 8
+					samples[dst + 2] = (p2 + (p2 >> 8)) >> 8
+				}
+			} else if (isYCCK) {
+				const c1 = rowScratch[1] ?? c0
+				const c2 = rowScratch[2] ?? c0
+				const c3 = rowScratch[3] ?? c0
+				for (let x = 0; x < width; x += 1) {
+					const y = ((c0[x] ?? 0) << 20) + 524_288
+					const cb = (c1[x] ?? 0) - 128
+					const cr = (c2[x] ?? 0) - 128
+					const k = c3[x] ?? 0
+					const rr = (y + cr * ycbcrRed) >> 20
+					const gg = (y - cr * ycbcrGreen + ((cb * -ycbcrMixed) & 0xffff_0000)) >> 20
+					const bb = (y + cb * ycbcrBlue) >> 20
+					const rClamped = rr < 0 ? 0 : rr > 255 ? 255 : rr
+					const gClamped = gg < 0 ? 0 : gg > 255 ? 255 : gg
+					const bClamped = bb < 0 ? 0 : bb > 255 ? 255 : bb
+					const p0 = (255 - rClamped) * k + 128
+					const p1 = (255 - gClamped) * k + 128
+					const p2 = (255 - bClamped) * k + 128
+					const dst = dstRow + x * 3
+					samples[dst] = (p0 + (p0 >> 8)) >> 8
+					samples[dst + 1] = (p1 + (p1 >> 8)) >> 8
+					samples[dst + 2] = (p2 + (p2 >> 8)) >> 8
+				}
+			} else {
+				const c1 = rowScratch[1] ?? c0
+				const c2 = rowScratch[2] ?? c0
+				for (let x = 0; x < width; x += 1) {
+					const y = ((c0[x] ?? 0) << 20) + 524_288
+					const cb = (c1[x] ?? 0) - 128
+					const cr = (c2[x] ?? 0) - 128
+					const rr = (y + cr * ycbcrRed) >> 20
+					const gg = (y - cr * ycbcrGreen + ((cb * -ycbcrMixed) & 0xffff_0000)) >> 20
+					const bb = (y + cb * ycbcrBlue) >> 20
+					const dst = dstRow + x * 3
+					samples[dst] = rr < 0 ? 0 : rr > 255 ? 255 : rr
+					samples[dst + 1] = gg < 0 ? 0 : gg > 255 ? 255 : gg
+					samples[dst + 2] = bb < 0 ? 0 : bb > 255 ? 255 : bb
+				}
+			}
 		}
-		return { width: frame.width, height: frame.height, samples }
+		return { width, height, samples }
+	}
+
+	static #buildInverseZigzag(): Uint8Array {
+		const inv = new Uint8Array(64)
+		for (let zig = 0; zig < 64; zig += 1) {
+			inv[JPEG_ZIGZAG[zig] ?? 0] = zig
+		}
+		return inv
 	}
 
 	#readByte(bytes: Uint8Array, offset: number): readonly [value: number, offset: number] {
@@ -207,6 +338,7 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 				context: { total },
 			})
 		}
+		const fastBits = JPEGDecoder.#fastBits
 		const lengths = new Uint8Array(257)
 		const codes = new Uint16Array(256)
 		const limits = new Uint32Array(18)
@@ -229,109 +361,145 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 			code = (code + count) * 2
 		}
 		limits[17] = 0xffff_ffff
-		const fast = Uint8Array.from({ length: 1 << JPEG_FAST_BITS }, (_, prefix) => {
-			const padded = prefix << (16 - JPEG_FAST_BITS)
-			for (let length = 1; length <= JPEG_FAST_BITS; length += 1) {
+		const fastSize = 1 << fastBits
+		const fast = new Uint8Array(fastSize)
+		for (let prefix = 0; prefix < fastSize; prefix += 1) {
+			const padded = prefix << (16 - fastBits)
+			let found = 255
+			for (let length = 1; length <= fastBits; length += 1) {
 				if (padded < (limits[length] ?? 0)) {
-					return (prefix >> (JPEG_FAST_BITS - length)) + (offsets[length] ?? 0)
+					found = (prefix >> (fastBits - length)) + (offsets[length] ?? 0)
+					break
 				}
 			}
-			return 255
-		})
+			fast[prefix] = found
+		}
 		const stored = new Uint8Array(256)
 		stored.set(values.subarray(0, 256))
-		const combined = new Int16Array(1 << JPEG_FAST_BITS)
-		for (let prefix = 0; prefix < combined.length; prefix += 1) {
+		const combined = new Int16Array(fastSize)
+		const fastMask = fastSize - 1
+		for (let prefix = 0; prefix < fastSize; prefix += 1) {
 			const symbol = fast[prefix] ?? 255
+			if (symbol >= 255) continue
 			const pair = stored[symbol] ?? 0
 			const length = lengths[symbol] ?? 0
 			const magnitude = pair & 15
-			const raw = ((prefix << length) & ((1 << JPEG_FAST_BITS) - 1)) >> (JPEG_FAST_BITS - magnitude)
+			if (magnitude === 0 || length + magnitude > fastBits) continue
+			const raw = ((prefix << length) & fastMask) >> (fastBits - magnitude)
 			const value = raw < 1 << (magnitude - 1) ? raw - (1 << magnitude) + 1 : raw
-			const fits = symbol < 255 && magnitude !== 0 && length + magnitude <= JPEG_FAST_BITS
-			if (fits && value >= -128 && value <= 127) {
+			if (value >= -128 && value <= 127) {
 				combined[prefix] = value * 256 + ((pair >> 4) & 15) * 16 + length + magnitude
 			}
 		}
 		return { fast, codes, lengths, values: stored, limits, offsets, combined }
 	}
 
-	#fillBits(bytes: Uint8Array, bits: JPEGBits): JPEGBits {
-		let offset = bits.offset
-		let buffer = bits.buffer
-		let count = bits.count
+	// Mutable bit reader stored in Int32Array(5): [offset, buffer, count, marker (-1=none), ended (0/1)]
+	#fillBitsInPlace(bytes: Uint8Array, state: Int32Array): void {
+		const byteLen = bytes.length
+		let offset = state[0] ?? 0
+		let buffer = (state[1] ?? 0) >>> 0
+		let count = state[2] ?? 0
+		const ended = (state[4] ?? 0) !== 0
 		for (let step = 0; step < 8; step += 1) {
-			const [byte, after] = bits.ended ? [0, offset] : this.#readByte(bytes, offset)
-			const [code, next] =
-				byte === 0xff ? this.#readByte(bytes, this.#findFill(bytes, after)) : [0, after]
-			if (code !== 0) return { offset: next, buffer, count, marker: code, ended: true }
-			offset = next
+			if (ended) {
+				count += 8
+				if (count > 24) break
+				continue
+			}
+			const byte = offset < byteLen ? (bytes[offset] ?? 0) : 0
+			if (offset < byteLen) offset += 1
+			if (byte === 0xff) {
+				let scan = offset
+				for (let probe = offset; probe < byteLen && bytes[probe] === 0xff; probe += 1) {
+					scan = probe + 1
+				}
+				const code = scan < byteLen ? (bytes[scan] ?? 0) : 0
+				const next = scan < byteLen ? scan + 1 : scan
+				if (code !== 0) {
+					state[0] = next
+					state[1] = buffer
+					state[2] = count
+					state[3] = code
+					state[4] = 1
+					return
+				}
+				offset = next
+			}
 			buffer = (buffer | (byte << (24 - count))) >>> 0
 			count += 8
 			if (count > 24) break
 		}
-		return { offset, buffer, count, marker: bits.marker, ended: bits.ended }
+		state[0] = offset
+		state[1] = buffer
+		state[2] = count
 	}
 
-	#decodeHuffman(
-		bytes: Uint8Array,
-		bits: JPEGBits,
-		table: JPEGHuffman | undefined,
-	): readonly [symbol: number, bits: JPEGBits] {
-		const filled = bits.count < 16 ? this.#fillBits(bytes, bits) : bits
-		if (table === undefined) return [0, filled]
-		const symbol = table.fast[filled.buffer >>> (32 - JPEG_FAST_BITS)] ?? 255
+	#decodeHuffmanInPlace(bytes: Uint8Array, state: Int32Array, table: JPEGHuffman): number {
+		if ((state[2] ?? 0) < 16) this.#fillBitsInPlace(bytes, state)
+		const buffer = (state[1] ?? 0) >>> 0
+		const count = state[2] ?? 0
+		const fastBits = JPEGDecoder.#fastBits
+		const symbol = table.fast[buffer >>> (32 - fastBits)] ?? 255
 		if (symbol < 255) {
 			const length = table.lengths[symbol] ?? 0
-			if (length > filled.count) return [-1, filled]
-			const buffer = (filled.buffer << length) >>> 0
-			return [table.values[symbol] ?? 0, { ...filled, buffer, count: filled.count - length }]
+			if (length > count) return -1
+			state[1] = (buffer << length) >>> 0
+			state[2] = count - length
+			return table.values[symbol] ?? 0
 		}
-		const prefix = filled.buffer >>> 16
+		const prefix = buffer >>> 16
 		let length = 17
-		for (let candidate = JPEG_FAST_BITS + 1; candidate < 17; candidate += 1) {
+		for (let candidate = fastBits + 1; candidate < 17; candidate += 1) {
 			if (prefix < (table.limits[candidate] ?? 0)) {
 				length = candidate
 				break
 			}
 		}
-		if (length === 17) return [-1, { ...filled, count: filled.count - 16 }]
-		if (length > filled.count) return [-1, filled]
-		const index = (filled.buffer >>> (32 - length)) + (table.offsets[length] ?? 0)
-		if (index < 0 || index >= 256) return [-1, filled]
-		const buffer = (filled.buffer << length) >>> 0
-		return [table.values[index] ?? 0, { ...filled, buffer, count: filled.count - length }]
+		if (length === 17) {
+			state[2] = count - 16
+			return -1
+		}
+		if (length > count) return -1
+		const index = (buffer >>> (32 - length)) + (table.offsets[length] ?? 0)
+		if (index < 0 || index >= 256) return -1
+		state[1] = (buffer << length) >>> 0
+		state[2] = count - length
+		return table.values[index] ?? 0
 	}
 
-	#readBits(
-		bytes: Uint8Array,
-		bits: JPEGBits,
-		count: number,
-	): readonly [value: number, bits: JPEGBits] {
-		const filled = bits.count < count ? this.#fillBits(bytes, bits) : bits
-		if (filled.count < count) return [0, filled]
-		const rotated = ((filled.buffer << count) | (filled.buffer >>> (-count & 31))) >>> 0
-		const mask = (1 << count) - 1
-		const buffer = (rotated & ~mask) >>> 0
-		return [rotated & mask, { ...filled, buffer, count: filled.count - count }]
+	#readBitsInPlace(bytes: Uint8Array, state: Int32Array, count: number): number {
+		if (count === 0) return 0
+		if ((state[2] ?? 0) < count) this.#fillBitsInPlace(bytes, state)
+		const avail = state[2] ?? 0
+		if (avail < count) return 0
+		const buffer = (state[1] ?? 0) >>> 0
+		const value = buffer >>> (32 - count)
+		state[1] = (buffer << count) >>> 0
+		state[2] = avail - count
+		return value
 	}
 
-	#receiveBits(
-		bytes: Uint8Array,
-		bits: JPEGBits,
-		count: number,
-	): readonly [value: number, bits: JPEGBits] {
-		const filled = bits.count < count ? this.#fillBits(bytes, bits) : bits
-		if (filled.count < count) return [0, filled]
-		const [value, after] = this.#readBits(bytes, filled, count)
-		return [filled.buffer >>> 31 === 1 ? value : value + 1 - (1 << count), after]
+	#receiveBitsInPlace(bytes: Uint8Array, state: Int32Array, count: number): number {
+		if (count === 0) return 0
+		if ((state[2] ?? 0) < count) this.#fillBitsInPlace(bytes, state)
+		const avail = state[2] ?? 0
+		if (avail < count) return 0
+		const buffer = (state[1] ?? 0) >>> 0
+		const value = buffer >>> (32 - count)
+		state[1] = (buffer << count) >>> 0
+		state[2] = avail - count
+		return buffer >>> 31 === 1 ? value : value + 1 - (1 << count)
 	}
 
-	#readBit(bytes: Uint8Array, bits: JPEGBits): readonly [set: boolean, bits: JPEGBits] {
-		const filled = bits.count < 1 ? this.#fillBits(bytes, bits) : bits
-		if (filled.count < 1) return [false, filled]
-		const buffer = (filled.buffer << 1) >>> 0
-		return [filled.buffer >>> 31 === 1, { ...filled, buffer, count: filled.count - 1 }]
+	#readBitInPlace(bytes: Uint8Array, state: Int32Array): boolean {
+		if ((state[2] ?? 0) < 1) this.#fillBitsInPlace(bytes, state)
+		const avail = state[2] ?? 0
+		if (avail < 1) return false
+		const buffer = (state[1] ?? 0) >>> 0
+		state[1] = (buffer << 1) >>> 0
+		state[2] = avail - 1
+		return buffer >>> 31 === 1
 	}
 
 	#readQuantizers(
@@ -340,6 +508,7 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		tables: JPEGTables,
 	): readonly [tables: JPEGTables, offset: number] {
 		const [declared, start] = this.#readWord(bytes, offset)
+		const invZig = JPEGDecoder.#inverseZigzag
 		let left = declared - 2
 		let position = start
 		let quantizers = tables.quantizers
@@ -354,10 +523,13 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 			}
 			const wide = code >> 4 === 1
 			const [values, end] = this.#readBytes(bytes, after, wide ? 128 : 64)
-			const table = Uint16Array.from({ length: 64 }, (_, natural) => {
-				const zig = JPEG_ZIGZAG.findIndex((entry) => entry === natural)
-				return wide ? (values[zig * 2] ?? 0) * 256 + (values[zig * 2 + 1] ?? 0) : (values[zig] ?? 0)
-			})
+			const table = new Uint16Array(64)
+			for (let natural = 0; natural < 64; natural += 1) {
+				const zig = invZig[natural] ?? 0
+				table[natural] = wide
+					? (values[zig * 2] ?? 0) * 256 + (values[zig * 2 + 1] ?? 0)
+					: (values[zig] ?? 0)
+			}
 			quantizers = quantizers.with(code & 15, table)
 			left -= wide ? 129 : 65
 			position = end
@@ -673,15 +845,21 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 				context: { offset: counted, ids },
 			})
 		}
-		const latest = codes
 		const [spectral, end] = this.#readBytes(bytes, listed, 3)
 		const start = spectral[0] ?? 0
 		const stop = spectral[1] ?? 0
 		const high = (spectral[2] ?? 0) >> 4
 		const low = (spectral[2] ?? 0) & 15
 		const refused = frame.progressive
-			? start > 63 || stop > 63 || start > stop || high > 13 || low > 13
-			: start !== 0 || high !== 0 || low !== 0
+			? start > 63 ||
+				stop > 63 ||
+				start > stop ||
+				high > 13 ||
+				low > 13 ||
+				(start === 0 && stop !== 0) ||
+				(start > 0 && count !== 1) ||
+				(high !== 0 && high !== low + 1)
+			: start !== 0 || stop !== 63 || high !== 0 || low !== 0
 		if (refused) {
 			throw new ImageError(
 				`JPEG scan spectral range ${start}..${stop} (bits ${high}/${low}) is invalid.`,
@@ -691,8 +869,8 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		return [
 			{
 				components,
-				dc: latest.map((code) => code >> 4),
-				ac: latest.map((code) => code & 15),
+				dc: codes.map((code) => code >> 4),
+				ac: codes.map((code) => code & 15),
 				start,
 				end: frame.progressive ? stop : 63,
 				high,
@@ -702,246 +880,255 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		]
 	}
 
-	#decodeSequentialBlock(
+	#decodeSequentialBlockInPlace(
 		bytes: Uint8Array,
-		bits: JPEGBits,
-		dc: JPEGHuffman | undefined,
-		ac: JPEGHuffman | undefined,
+		state: Int32Array,
+		dc: JPEGHuffman,
+		ac: JPEGHuffman,
 		prediction: number,
-		quantizer: Uint16Array | undefined,
-	): readonly [block: Int16Array, bits: JPEGBits, prediction: number] {
-		const [size, coded] = this.#decodeHuffman(
-			bytes,
-			bits.count < 16 ? this.#fillBits(bytes, bits) : bits,
-			dc,
-		)
+		plane: Int16Array,
+		blockOffset: number,
+	): number {
+		const zigzag = JPEGDecoder.#zigzag
+		const fastBits = JPEGDecoder.#fastBits
+		const fastShift = 32 - fastBits
+		plane.fill(0, blockOffset, blockOffset + 64)
+		const size = this.#decodeHuffmanInPlace(bytes, state, dc)
 		if (size < 0 || size > 15) {
 			throw new ImageError('JPEG block holds an undefined DC Huffman code.', {
 				code: 'FORMAT',
-				context: { offset: coded.offset },
+				context: { offset: state[0] ?? 0 },
 			})
 		}
-		const [difference, received] = size === 0 ? [0, coded] : this.#receiveBits(bytes, coded, size)
+		const difference = size === 0 ? 0 : this.#receiveBitsInPlace(bytes, state, size)
 		const value = prediction + difference
-		const scale = quantizer?.[0] ?? 0
-		if ((value | 0) !== value || !this.#matchesShort(value, scale)) {
+		if ((value | 0) !== value || value < -32_768 || value > 32_767) {
 			throw new ImageError(`JPEG DC value ${value} overflows 16-bit signed coefficient range.`, {
 				code: 'FORMAT',
-				context: { offset: received.offset, value },
+				context: { offset: state[0] ?? 0, value },
 			})
 		}
-		const entries: Array<readonly [natural: number, value: number]> = [[0, value * scale]]
+		plane[blockOffset] = value
+		const acCombined = ac.combined
 		let position = 1
-		let state = received
 		for (let step = 0; step < 64; step += 1) {
-			const ready = state.count < 16 ? this.#fillBits(bytes, state) : state
-			const fast = ac?.combined[ready.buffer >>> (32 - JPEG_FAST_BITS)] ?? 0
-			const [symbol, decoded] = fast === 0 ? this.#decodeHuffman(bytes, ready, ac) : [0, ready]
-			if (symbol < 0) {
-				throw new ImageError('JPEG block holds an undefined AC Huffman code.', {
-					code: 'FORMAT',
-					context: { offset: ready.offset },
-				})
-			}
+			if ((state[2] ?? 0) < 16) this.#fillBitsInPlace(bytes, state)
+			const buffer = (state[1] ?? 0) >>> 0
+			const count = state[2] ?? 0
+			const fast = acCombined[buffer >>> fastShift] ?? 0
 			if (fast !== 0) {
 				const length = fast & 15
-				if (length > ready.count) {
+				if (length > count) {
 					throw new ImageError('JPEG stream ended inside an AC Huffman code.', {
 						code: 'FORMAT',
-						context: { offset: ready.offset },
+						context: { offset: state[0] ?? 0 },
 					})
 				}
-				const zig = JPEG_ZIGZAG[position + ((fast >> 4) & 15)] ?? 63
-				entries.push([zig, (fast >> 8) * (quantizer?.[zig] ?? 0)])
-				position += ((fast >> 4) & 15) + 1
-				state = { ...ready, buffer: (ready.buffer << length) >>> 0, count: ready.count - length }
-			} else if ((symbol & 15) === 0) {
-				state = decoded
-				if (symbol !== 0xf0) break
-				position += 16
+				const runZeros = (fast >> 4) & 15
+				const zig = zigzag[position + runZeros] ?? 63
+				plane[blockOffset + zig] = fast >> 8
+				position += runZeros + 1
+				state[1] = (buffer << length) >>> 0
+				state[2] = count - length
 			} else {
-				const zig = JPEG_ZIGZAG[position + (symbol >> 4)] ?? 63
-				const [coefficient, after] = this.#receiveBits(bytes, decoded, symbol & 15)
-				entries.push([zig, coefficient * (quantizer?.[zig] ?? 0)])
-				position += (symbol >> 4) + 1
-				state = after
+				const symbol = this.#decodeHuffmanInPlace(bytes, state, ac)
+				if (symbol < 0) {
+					throw new ImageError('JPEG block holds an undefined AC Huffman code.', {
+						code: 'FORMAT',
+						context: { offset: state[0] ?? 0 },
+					})
+				}
+				const mag = symbol & 15
+				if (mag === 0) {
+					if (symbol !== 0xf0) break
+					position += 16
+				} else {
+					const runZeros = symbol >> 4
+					const zig = zigzag[position + runZeros] ?? 63
+					plane[blockOffset + zig] = this.#receiveBitsInPlace(bytes, state, mag)
+					position += runZeros + 1
+				}
 			}
 			if (position >= 64) break
 		}
-		const assigned = new Map(entries)
-		const block = Int16Array.from({ length: 64 }, (_, index) => assigned.get(index) ?? 0)
-		return [block, state, value]
+		return value
 	}
 
-	#decodeProgressiveDC(
+	#decodeProgressiveDCInPlace(
 		bytes: Uint8Array,
-		bits: JPEGBits,
-		previous: Int16Array,
+		state: Int32Array,
 		table: JPEGHuffman | undefined,
 		prediction: number,
 		scan: JPEGScan,
-	): readonly [block: Int16Array, bits: JPEGBits, prediction: number] {
+		plane: Int16Array,
+		blockOffset: number,
+	): number {
 		if (scan.end !== 0) {
 			throw new ImageError('Progressive JPEG scan mixes DC and AC coefficients.', {
 				code: 'FORMAT',
-				context: { offset: bits.offset, end: scan.end },
+				context: { offset: state[0] ?? 0, end: scan.end },
 			})
 		}
-		const filled = bits.count < 16 ? this.#fillBits(bytes, bits) : bits
+		if ((state[2] ?? 0) < 16) this.#fillBitsInPlace(bytes, state)
 		if (scan.high !== 0) {
-			const [set, after] = this.#readBit(bytes, filled)
-			const nextDC = set ? (previous[0] ?? 0) + (1 << scan.low) : (previous[0] ?? 0)
-			const block = Int16Array.from(previous, (entry, index) => (index === 0 ? nextDC : entry))
-			return [block, after, prediction]
+			if (this.#readBitInPlace(bytes, state)) {
+				plane[blockOffset] = (plane[blockOffset] ?? 0) + (1 << scan.low)
+			}
+			return prediction
 		}
-		const [size, coded] = this.#decodeHuffman(bytes, filled, table)
+		if (table === undefined) {
+			throw new ImageError('Progressive JPEG DC scan references a missing Huffman table.', {
+				code: 'FORMAT',
+				context: { offset: state[0] ?? 0 },
+			})
+		}
+		const size = this.#decodeHuffmanInPlace(bytes, state, table)
 		if (size < 0 || size > 15) {
 			throw new ImageError('Progressive JPEG block holds an undefined DC Huffman code.', {
 				code: 'FORMAT',
-				context: { offset: filled.offset },
+				context: { offset: state[0] ?? 0 },
 			})
 		}
-		const [difference, received] = size === 0 ? [0, coded] : this.#receiveBits(bytes, coded, size)
+		const difference = size === 0 ? 0 : this.#receiveBitsInPlace(bytes, state, size)
 		const value = prediction + difference
 		if ((value | 0) !== value || !this.#matchesShort(value, 1 << scan.low)) {
 			throw new ImageError(`Progressive JPEG DC value ${value} overflows 16-bit range.`, {
 				code: 'FORMAT',
-				context: { offset: received.offset, value },
+				context: { offset: state[0] ?? 0, value },
 			})
 		}
-		const nextDC = value * (1 << scan.low)
-		const block = Int16Array.from(previous, (entry, index) => (index === 0 ? nextDC : entry))
-		return [block, received, value]
+		plane[blockOffset] = value * (1 << scan.low)
+		return value
 	}
 
-	#decodeProgressiveAC(
+	#decodeProgressiveACInPlace(
 		bytes: Uint8Array,
-		bits: JPEGBits,
-		previous: Int16Array,
-		table: JPEGHuffman | undefined,
+		state: Int32Array,
+		table: JPEGHuffman,
 		run: number,
 		scan: JPEGScan,
-	): readonly [block: Int16Array, bits: JPEGBits, run: number] {
+		plane: Int16Array,
+		blockOffset: number,
+	): number {
 		if (scan.start === 0) {
 			throw new ImageError('Progressive JPEG AC scan starts at DC position 0.', {
 				code: 'FORMAT',
-				context: { offset: bits.offset },
+				context: { offset: state[0] ?? 0 },
 			})
 		}
-		if (run > 0) return [previous, bits, run - 1]
-		const entries: Array<readonly [natural: number, value: number]> = []
+		if (run > 0) return run - 1
+		const zigzag = JPEGDecoder.#zigzag
+		const fastBits = JPEGDecoder.#fastBits
+		const fastShift = 32 - fastBits
+		const combined = table.combined
+		const scale = 1 << scan.low
+		const scanEnd = scan.end
 		let position = scan.start
-		let state = bits
 		let left = 0
 		for (let step = 0; step < 64; step += 1) {
-			const ready = state.count < 16 ? this.#fillBits(bytes, state) : state
-			const fast = table?.combined[ready.buffer >>> (32 - JPEG_FAST_BITS)] ?? 0
-			const [symbol, decoded] = fast === 0 ? this.#decodeHuffman(bytes, ready, table) : [0, ready]
-			if (symbol < 0) {
-				throw new ImageError('Progressive JPEG block holds an undefined AC Huffman code.', {
-					code: 'FORMAT',
-					context: { offset: ready.offset },
-				})
-			}
+			if ((state[2] ?? 0) < 16) this.#fillBitsInPlace(bytes, state)
+			const buffer = (state[1] ?? 0) >>> 0
+			const count = state[2] ?? 0
+			const fast = combined[buffer >>> fastShift] ?? 0
 			if (fast !== 0) {
 				const length = fast & 15
-				if (length > ready.count) {
+				if (length > count) {
 					throw new ImageError('JPEG stream ended inside an AC Huffman code.', {
 						code: 'FORMAT',
-						context: { offset: ready.offset },
+						context: { offset: state[0] ?? 0 },
 					})
 				}
-				const zig = JPEG_ZIGZAG[position + ((fast >> 4) & 15)] ?? 63
-				entries.push([zig, (fast >> 8) * (1 << scan.low)])
-				position += ((fast >> 4) & 15) + 1
-				state = { ...ready, buffer: (ready.buffer << length) >>> 0, count: ready.count - length }
-			} else if ((symbol & 15) === 0 && symbol >> 4 < 15) {
-				const zeros = symbol >> 4
-				const [extra, after] = zeros === 0 ? [0, decoded] : this.#readBits(bytes, decoded, zeros)
-				left = (1 << zeros) + extra - 1
-				state = after
-				break
-			} else if ((symbol & 15) === 0) {
-				position += 16
-				state = decoded
+				const runZeros = (fast >> 4) & 15
+				const zig = zigzag[position + runZeros] ?? 63
+				plane[blockOffset + zig] = (fast >> 8) * scale
+				position += runZeros + 1
+				state[1] = (buffer << length) >>> 0
+				state[2] = count - length
 			} else {
-				const zig = JPEG_ZIGZAG[position + (symbol >> 4)] ?? 63
-				const [coefficient, after] = this.#receiveBits(bytes, decoded, symbol & 15)
-				entries.push([zig, coefficient * (1 << scan.low)])
-				position += (symbol >> 4) + 1
-				state = after
+				const symbol = this.#decodeHuffmanInPlace(bytes, state, table)
+				if (symbol < 0) {
+					throw new ImageError('Progressive JPEG block holds an undefined AC Huffman code.', {
+						code: 'FORMAT',
+						context: { offset: state[0] ?? 0 },
+					})
+				}
+				const mag = symbol & 15
+				const zeros = symbol >> 4
+				if (mag === 0 && zeros < 15) {
+					const extra = zeros === 0 ? 0 : this.#readBitsInPlace(bytes, state, zeros)
+					left = (1 << zeros) + extra - 1
+					break
+				}
+				if (mag === 0) {
+					position += 16
+				} else {
+					const zig = zigzag[position + zeros] ?? 63
+					plane[blockOffset + zig] = this.#receiveBitsInPlace(bytes, state, mag) * scale
+					position += zeros + 1
+				}
 			}
-			if (position > scan.end) break
+			if (position > scanEnd) break
 		}
-		if (entries.length === 0) return [previous, state, left]
-		const updates = new Map(entries)
-		const block = Int16Array.from(previous, (entry, index) => updates.get(index) ?? entry)
-		return [block, state, left]
+		return left
 	}
 
-	#refineProgressiveAC(
+	#refineProgressiveACInPlace(
 		bytes: Uint8Array,
-		bits: JPEGBits,
-		previous: Int16Array,
-		table: JPEGHuffman | undefined,
+		state: Int32Array,
+		table: JPEGHuffman,
 		run: number,
 		scan: JPEGScan,
-	): readonly [block: Int16Array, bits: JPEGBits, run: number] {
+		plane: Int16Array,
+		blockOffset: number,
+	): number {
 		if (scan.start === 0) {
 			throw new ImageError('Progressive JPEG AC refinement scan starts at DC position 0.', {
 				code: 'FORMAT',
-				context: { offset: bits.offset },
+				context: { offset: state[0] ?? 0 },
 			})
 		}
+		const zigzag = JPEGDecoder.#zigzag
 		const bit = 1 << scan.low
-		const entries: Array<readonly [natural: number, value: number]> = []
+		const scanEnd = scan.end
 		let position = scan.start
-		let state = bits
 		let left = run > 0 ? run - 1 : 0
 		for (let step = 0; step < 64; step += 1) {
-			const [symbol, decoded] = run > 0 ? [0, state] : this.#decodeHuffman(bytes, state, table)
-			if (symbol < 0 || ((symbol & 15) !== 0 && (symbol & 15) !== 1)) {
+			const symbol = run > 0 ? 0 : this.#decodeHuffmanInPlace(bytes, state, table)
+			const mag = symbol & 15
+			if (symbol < 0 || (mag !== 0 && mag !== 1)) {
 				throw new ImageError('Progressive JPEG block holds an invalid AC refinement code.', {
 					code: 'FORMAT',
-					context: { offset: state.offset },
+					context: { offset: state[0] ?? 0 },
 				})
 			}
-			const ending = run === 0 && (symbol & 15) === 0 && symbol >> 4 < 15
 			const zeros = symbol >> 4
-			const [extra, counted] =
-				ending && zeros > 0 ? this.#readBits(bytes, decoded, zeros) : [0, decoded]
-			const [sign, signed] = (symbol & 15) === 1 ? this.#readBit(bytes, counted) : [false, counted]
-			const value = (symbol & 15) === 1 ? (sign ? bit : -bit) : 0
+			const ending = run === 0 && mag === 0 && zeros < 15
+			const extra = ending && zeros > 0 ? this.#readBitsInPlace(bytes, state, zeros) : 0
+			const value = mag === 1 ? (this.#readBitInPlace(bytes, state) ? bit : -bit) : 0
 			const skips = run > 0 || ending ? 64 : zeros
 			if (ending) left = (1 << zeros) - 1 + extra
 			let skipped = skips
-			let inner = signed
 			let reached = position
-			for (let index = position; index <= scan.end; index += 1) {
-				const zig = JPEG_ZIGZAG[index] ?? 63
-				const coefficient = previous[zig] ?? 0
+			for (let index = position; index <= scanEnd; index += 1) {
+				const zig = zigzag[index] ?? 63
+				const slot = blockOffset + zig
+				const coefficient = plane[slot] ?? 0
 				reached = index + 1
 				if (coefficient !== 0) {
-					const [set, after] = this.#readBit(bytes, inner)
-					inner = after
-					if (set && (coefficient & bit) === 0) {
-						entries.push([zig, coefficient > 0 ? coefficient + bit : coefficient - bit])
+					if (this.#readBitInPlace(bytes, state) && (coefficient & bit) === 0) {
+						plane[slot] = coefficient > 0 ? coefficient + bit : coefficient - bit
 					}
 				} else if (skipped === 0) {
-					entries.push([zig, value])
+					plane[slot] = value
 					break
 				} else {
 					skipped -= 1
 				}
 			}
 			position = reached
-			state = inner
-			if (position > scan.end) break
+			if (position > scanEnd) break
 		}
-		if (entries.length === 0) return [previous, state, left]
-		const updates = new Map(entries)
-		const block = Int16Array.from(previous, (entry, index) => updates.get(index) ?? entry)
-		return [block, state, left]
+		return left
 	}
 
 	#collectUnit(
@@ -959,49 +1146,6 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		})
 	}
 
-	#locateBlock(
-		frame: JPEGFrame,
-		scan: JPEGScan,
-		unit: ReadonlyArray<
-			readonly [component: number, position: number, column: number, row: number]
-		>,
-		index: number,
-	): readonly [component: number, position: number, block: number, last: boolean] {
-		if (scan.components.length === 1) {
-			const component = scan.components[0] ?? 0
-			const across = ((frame.components[component]?.width ?? 0) + 7) >> 3
-			const grid = (frame.components[component]?.stride ?? 0) >> 3
-			return [component, 0, (index % across) + Math.floor(index / across) * grid, true]
-		}
-		const [component, position, column, row] = unit[index % unit.length] ?? [0, 0, 0, 0]
-		const described = frame.components[component]
-		const cell = Math.floor(index / unit.length)
-		const x = (cell % frame.columns) * (described?.horizontal ?? 1) + column
-		const y = Math.floor(cell / frame.columns) * (described?.vertical ?? 1) + row
-		const block = x + y * ((described?.stride ?? 0) >> 3)
-		return [component, position, block, index % unit.length === unit.length - 1]
-	}
-
-	#mergeScanPlanes(
-		coefficients: readonly Int16Array[],
-		scan: JPEGScan,
-		decodedBlocks: ReadonlyArray<readonly [component: number, block: number, samples: Int16Array]>,
-	): readonly Int16Array[] {
-		return coefficients.map((plane, component) => {
-			if (!scan.components.includes(component)) return plane
-			const byBlock = new Map(
-				decodedBlocks.flatMap(([entryComponent, block, samples]) =>
-					entryComponent === component ? [[block, samples] as const] : [],
-				),
-			)
-			if (byBlock.size === 0) return plane
-			return Int16Array.from(plane, (prior, index) => {
-				const updated = byBlock.get(index >> 6)
-				return updated !== undefined ? (updated[index & 63] ?? 0) : prior
-			})
-		})
-	}
-
 	#decodeScan(
 		bytes: Uint8Array,
 		offset: number,
@@ -1009,74 +1153,129 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		scan: JPEGScan,
 		tables: JPEGTables,
 		coefficients: readonly Int16Array[],
-	): readonly [coefficients: readonly Int16Array[], bits: JPEGBits] {
-		const decodedBlocks: Array<readonly [component: number, block: number, samples: Int16Array]> =
-			[]
+	): readonly [offset: number, marker: number | undefined] {
+		const needDC = !frame.progressive || (scan.start === 0 && scan.high === 0)
+		const needAC = !frame.progressive || scan.start > 0
+		for (let pos = 0; pos < scan.components.length; pos += 1) {
+			const compIndex = scan.components[pos] ?? 0
+			const comp = frame.components[compIndex]
+			if (comp === undefined || tables.quantizers[comp.quantizer] === undefined) {
+				throw new ImageError(
+					`JPEG scan references missing quantization table ${comp?.quantizer ?? 0}.`,
+					{ code: 'FORMAT', context: { offset, component: comp?.id } },
+				)
+			}
+			const dcIndex = scan.dc[pos] ?? 0
+			if (needDC && tables.dc[dcIndex] === undefined) {
+				throw new ImageError(`JPEG scan references missing DC Huffman table ${dcIndex}.`, {
+					code: 'FORMAT',
+					context: { offset, table: dcIndex },
+				})
+			}
+			const acIndex = scan.ac[pos] ?? 0
+			if (needAC && tables.ac[acIndex] === undefined) {
+				throw new ImageError(`JPEG scan references missing AC Huffman table ${acIndex}.`, {
+					code: 'FORMAT',
+					context: { offset, table: acIndex },
+				})
+			}
+		}
+
 		const unit = this.#collectUnit(frame, scan)
+		const unitLen = unit.length
 		const single = scan.components.length === 1
-		const only = frame.components[scan.components[0] ?? 0]
-		const blocks = (((only?.width ?? 0) + 7) >> 3) * (((only?.height ?? 0) + 7) >> 3)
-		const total = single ? blocks : frame.columns * frame.rows * unit.length
+		const singleComp = scan.components[0] ?? 0
+		const only = frame.components[singleComp]
+		const singleAcross = ((only?.width ?? 0) + 7) >> 3
+		const singleDown = ((only?.height ?? 0) + 7) >> 3
+		const singleGrid = (only?.stride ?? 0) >> 3
+		const total = single ? singleAcross * singleDown : frame.columns * frame.rows * unitLen
 		const interval = tables.interval === 0 ? 0x7fff_ffff : tables.interval
-		const reset: JPEGBits = { offset, buffer: 0, count: 0, marker: undefined, ended: false }
-		let bits = reset
-		let predictions: readonly number[] = [0, 0, 0, 0]
+
+		const state = new Int32Array(5)
+		state[0] = offset
+		state[3] = -1
+		const predictions = new Int32Array(4)
 		let run = 0
 		let todo = interval
 		for (let index = 0; index < total; index += 1) {
-			const [component, position, block, last] = this.#locateBlock(frame, scan, unit, index)
-			const plane = coefficients[component] ?? new Int16Array(64)
-			const previous = plane.subarray(block * 64, block * 64 + 64)
+			const unitIdx = single ? 0 : index % unitLen
+			const unitEntry = single ? undefined : unit[unitIdx]
+			const component = single ? singleComp : (unitEntry?.[0] ?? 0)
+			const position = single ? 0 : (unitEntry?.[1] ?? 0)
+			const last = single ? true : unitIdx === unitLen - 1
+			const described = frame.components[component]
+			const block = single
+				? (index % singleAcross) + Math.floor(index / singleAcross) * singleGrid
+				: (Math.floor(index / unitLen) % frame.columns) * (described?.horizontal ?? 1) +
+					(unitEntry?.[2] ?? 0) +
+					(Math.floor(Math.floor(index / unitLen) / frame.columns) * (described?.vertical ?? 1) +
+						(unitEntry?.[3] ?? 0)) *
+						((described?.stride ?? 0) >> 3)
+			const plane = coefficients[component]
+			if (plane === undefined) continue
+			const blockOffset = block * 64
 			const dc = tables.dc[scan.dc[position] ?? 0]
 			const ac = tables.ac[scan.ac[position] ?? 0]
 			const prediction = predictions[component] ?? 0
 			if (!frame.progressive) {
-				const quantizer = tables.quantizers[frame.components[component]?.quantizer ?? 0]
-				const [decoded, after, value] = this.#decodeSequentialBlock(
+				if (dc === undefined || ac === undefined) {
+					throw new ImageError('JPEG sequential scan is missing required Huffman tables.', {
+						code: 'FORMAT',
+						context: { offset: state[0] ?? 0 },
+					})
+				}
+				predictions[component] = this.#decodeSequentialBlockInPlace(
 					bytes,
-					bits,
+					state,
 					dc,
 					ac,
 					prediction,
-					quantizer,
+					plane,
+					blockOffset,
 				)
-				decodedBlocks.push([component, block, decoded])
-				bits = after
-				predictions = predictions.with(component, value)
-			} else if (!single || (!bits.ended && scan.start === 0)) {
-				const [decoded, after, value] = this.#decodeProgressiveDC(
+			} else if (!single || scan.start === 0) {
+				predictions[component] = this.#decodeProgressiveDCInPlace(
 					bytes,
-					bits,
-					previous,
+					state,
 					dc,
 					prediction,
 					scan,
+					plane,
+					blockOffset,
 				)
-				decodedBlocks.push([component, block, decoded])
-				bits = after
-				predictions = predictions.with(component, value)
-			} else if (!bits.ended) {
-				const [decoded, after, left] =
+			} else {
+				if (ac === undefined) {
+					throw new ImageError('JPEG progressive AC scan is missing its Huffman table.', {
+						code: 'FORMAT',
+						context: { offset: state[0] ?? 0 },
+					})
+				}
+				run =
 					scan.high === 0
-						? this.#decodeProgressiveAC(bytes, bits, previous, ac, run, scan)
-						: this.#refineProgressiveAC(bytes, bits, previous, ac, run, scan)
-				decodedBlocks.push([component, block, decoded])
-				bits = after
-				run = left
+						? this.#decodeProgressiveACInPlace(bytes, state, ac, run, scan, plane, blockOffset)
+						: this.#refineProgressiveACInPlace(bytes, state, ac, run, scan, plane, blockOffset)
 			}
-			todo -= last ? 1 : 0
-			const ready = last && todo <= 0 && bits.count < 24 ? this.#fillBits(bytes, bits) : bits
-			if (last && todo <= 0 && !this.#matchesRestart(ready.marker)) {
-				return [this.#mergeScanPlanes(coefficients, scan, decodedBlocks), ready]
-			}
-			if (last && todo <= 0) {
-				bits = { ...reset, offset: ready.offset }
-				predictions = [0, 0, 0, 0]
-				run = 0
-				todo = interval
+			if (last) {
+				todo -= 1
+				if (todo <= 0) {
+					if ((state[2] ?? 0) < 24) this.#fillBitsInPlace(bytes, state)
+					const marker = state[3] === -1 ? undefined : state[3]
+					if (!this.#matchesRestart(marker)) {
+						return [state[0] ?? 0, marker]
+					}
+					state[1] = 0
+					state[2] = 0
+					state[3] = -1
+					state[4] = 0
+					predictions.fill(0)
+					run = 0
+					todo = interval
+				}
 			}
 		}
-		return [this.#mergeScanPlanes(coefficients, scan, decodedBlocks), bits]
+		const finalMarker = state[3] === -1 ? undefined : state[3]
+		return [state[0] ?? 0, finalMarker]
 	}
 
 	#decodeScans(
@@ -1086,13 +1285,12 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		offset: number,
 	): readonly [coefficients: readonly Int16Array[], tables: JPEGTables] {
 		const [opening, after] = this.#readMarker(bytes, offset, undefined)
-		const empty = frame.components.map(
+		const coefficients = frame.components.map(
 			(component) => new Int16Array(component.stride * component.rows),
 		)
 		let marker = opening
 		let position = after
 		let current = tables
-		let coefficients: readonly Int16Array[] = empty
 		let decodedAnyScan = false
 		for (let step = 0; step < bytes.length; step += 1) {
 			if (marker === JPEG_MARKERS.end) break
@@ -1111,16 +1309,20 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 			}
 			if (marker === JPEG_MARKERS.scan) {
 				const [scan, scanned] = this.#readScan(bytes, position, frame)
-				const [decoded, bits] = this.#decodeScan(bytes, scanned, frame, scan, current, coefficients)
+				const [endOffset, bitsMarker] = this.#decodeScan(
+					bytes,
+					scanned,
+					frame,
+					scan,
+					current,
+					coefficients,
+				)
 				const [pending, resumed] =
-					bits.marker === undefined
-						? this.#findMarker(bytes, bits.offset)
-						: [bits.marker, bits.offset]
+					bitsMarker === undefined ? this.#findMarker(bytes, endOffset) : [bitsMarker, endOffset]
 				const [next, later] = this.#readMarker(bytes, resumed, pending)
 				const [following, end] = this.#matchesRestart(next)
 					? this.#readMarker(bytes, later, undefined)
 					: [next, later]
-				coefficients = decoded
 				decodedAnyScan = true
 				marker = following
 				position = end
@@ -1159,26 +1361,132 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		return [coefficients, current]
 	}
 
-	#dequantize(coefficients: Int16Array, quantizer: Uint16Array | undefined): Int16Array {
-		return Int16Array.from(coefficients, (value, index) => value * (quantizer?.[index % 64] ?? 0))
-	}
-
 	#computePlane(
 		component: JPEGComponent,
 		coefficients: Int16Array,
-		unitQuantizer: Uint16Array,
+		quantizer: Uint16Array,
+		work: Float64Array,
 	): Uint8Array {
-		const plane = new Uint8Array(component.stride * component.rows)
+		const [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = JPEG_IDCT
+		const stride = component.stride
+		const plane = new Uint8Array(stride * component.rows)
 		const across = (component.width + 7) >> 3
 		const down = (component.height + 7) >> 3
-		for (let index = 0; index < across * down; index += 1) {
-			const column = index % across
-			const row = Math.floor(index / across)
-			const at = (column + row * (component.stride >> 3)) * 64
-			const samples = computeJPEGIDCT(coefficients.subarray(at, at + 64), unitQuantizer)
-			for (let line = 0; line < 8; line += 1) {
-				const start = (row * 8 + line) * component.stride + column * 8
-				plane.set(samples.subarray(line * 8, line * 8 + 8), start)
+		const grid = stride >> 3
+		const bias = 65_536 + 128 * 131_072
+		for (let blockRow = 0; blockRow < down; blockRow += 1) {
+			const rowBlockBase = blockRow * grid
+			const pixelRowBase = blockRow * 8 * stride
+			for (let blockCol = 0; blockCol < across; blockCol += 1) {
+				const at = (rowBlockBase + blockCol) * 64
+				for (let column = 0; column < 8; column += 1) {
+					const s0 = (coefficients[at + column] ?? 0) * (quantizer[column] ?? 0)
+					const s1 = (coefficients[at + column + 8] ?? 0) * (quantizer[column + 8] ?? 0)
+					const s2 = (coefficients[at + column + 16] ?? 0) * (quantizer[column + 16] ?? 0)
+					const s3 = (coefficients[at + column + 24] ?? 0) * (quantizer[column + 24] ?? 0)
+					const s4 = (coefficients[at + column + 32] ?? 0) * (quantizer[column + 32] ?? 0)
+					const s5 = (coefficients[at + column + 40] ?? 0) * (quantizer[column + 40] ?? 0)
+					const s6 = (coefficients[at + column + 48] ?? 0) * (quantizer[column + 48] ?? 0)
+					const s7 = (coefficients[at + column + 56] ?? 0) * (quantizer[column + 56] ?? 0)
+					if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
+						const dc = s0 * 4
+						work[column] = dc
+						work[column + 8] = dc
+						work[column + 16] = dc
+						work[column + 24] = dc
+						work[column + 32] = dc
+						work[column + 40] = dc
+						work[column + 48] = dc
+						work[column + 56] = dc
+					} else {
+						const rotated = (s2 + s6) * c0
+						const even2 = rotated + s6 * c1
+						const even3 = rotated + s2 * c2
+						const even0 = (s0 + s4) * 4096
+						const even1 = (s0 - s4) * 4096
+						const shared = (s7 + s3 + s5 + s1) * c3
+						const p1 = shared + (s7 + s1) * c8
+						const p2 = shared + (s5 + s3) * c9
+						const p3 = (s7 + s3) * c10
+						const p4 = (s5 + s1) * c11
+						const x0 = even0 + even3 + 512
+						const x1 = even1 + even2 + 512
+						const x2 = even1 - even2 + 512
+						const x3 = even0 - even3 + 512
+						const t0 = s7 * c4 + p1 + p3
+						const t1 = s5 * c5 + p2 + p4
+						const t2 = s3 * c6 + p2 + p3
+						const t3 = s1 * c7 + p1 + p4
+						work[column] = Math.floor((x0 + t3) / 1024)
+						work[column + 8] = Math.floor((x1 + t2) / 1024)
+						work[column + 16] = Math.floor((x2 + t1) / 1024)
+						work[column + 24] = Math.floor((x3 + t0) / 1024)
+						work[column + 32] = Math.floor((x3 - t0) / 1024)
+						work[column + 40] = Math.floor((x2 - t1) / 1024)
+						work[column + 48] = Math.floor((x1 - t2) / 1024)
+						work[column + 56] = Math.floor((x0 - t3) / 1024)
+					}
+				}
+				const colOffset = pixelRowBase + blockCol * 8
+				for (let line = 0; line < 8; line += 1) {
+					const base = line * 8
+					const s0 = work[base] ?? 0
+					const s1 = work[base + 1] ?? 0
+					const s2 = work[base + 2] ?? 0
+					const s3 = work[base + 3] ?? 0
+					const s4 = work[base + 4] ?? 0
+					const s5 = work[base + 5] ?? 0
+					const s6 = work[base + 6] ?? 0
+					const s7 = work[base + 7] ?? 0
+					const dst = colOffset + line * stride
+					if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
+						const v = Math.floor((s0 * 4096 + bias) / 131_072)
+						const clamped = v < 0 ? 0 : v > 255 ? 255 : v
+						plane[dst] = clamped
+						plane[dst + 1] = clamped
+						plane[dst + 2] = clamped
+						plane[dst + 3] = clamped
+						plane[dst + 4] = clamped
+						plane[dst + 5] = clamped
+						plane[dst + 6] = clamped
+						plane[dst + 7] = clamped
+					} else {
+						const rotated = (s2 + s6) * c0
+						const even2 = rotated + s6 * c1
+						const even3 = rotated + s2 * c2
+						const even0 = (s0 + s4) * 4096
+						const even1 = (s0 - s4) * 4096
+						const shared = (s7 + s3 + s5 + s1) * c3
+						const p1 = shared + (s7 + s1) * c8
+						const p2 = shared + (s5 + s3) * c9
+						const p3 = (s7 + s3) * c10
+						const p4 = (s5 + s1) * c11
+						const x0 = even0 + even3 + bias
+						const x1 = even1 + even2 + bias
+						const x2 = even1 - even2 + bias
+						const x3 = even0 - even3 + bias
+						const t0 = s7 * c4 + p1 + p3
+						const t1 = s5 * c5 + p2 + p4
+						const t2 = s3 * c6 + p2 + p3
+						const t3 = s1 * c7 + p1 + p4
+						const v0 = Math.floor((x0 + t3) / 131_072)
+						const v1 = Math.floor((x1 + t2) / 131_072)
+						const v2 = Math.floor((x2 + t1) / 131_072)
+						const v3 = Math.floor((x3 + t0) / 131_072)
+						const v4 = Math.floor((x3 - t0) / 131_072)
+						const v5 = Math.floor((x2 - t1) / 131_072)
+						const v6 = Math.floor((x1 - t2) / 131_072)
+						const v7 = Math.floor((x0 - t3) / 131_072)
+						plane[dst] = v0 < 0 ? 0 : v0 > 255 ? 255 : v0
+						plane[dst + 1] = v1 < 0 ? 0 : v1 > 255 ? 255 : v1
+						plane[dst + 2] = v2 < 0 ? 0 : v2 > 255 ? 255 : v2
+						plane[dst + 3] = v3 < 0 ? 0 : v3 > 255 ? 255 : v3
+						plane[dst + 4] = v4 < 0 ? 0 : v4 > 255 ? 255 : v4
+						plane[dst + 5] = v5 < 0 ? 0 : v5 > 255 ? 255 : v5
+						plane[dst + 6] = v6 < 0 ? 0 : v6 > 255 ? 255 : v6
+						plane[dst + 7] = v7 < 0 ? 0 : v7 > 255 ? 255 : v7
+					}
+				}
 			}
 		}
 		return plane
@@ -1196,130 +1504,74 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		return (half + row) % vertical >= half ? [later, earlier] : [earlier, later]
 	}
 
-	#resampleChroma(
-		near: Uint8Array,
-		far: Uint8Array,
+	#resampleChromaInto(
+		plane: Uint8Array,
+		nearOffset: number,
+		farOffset: number,
 		width: number,
 		horizontal: number,
 		vertical: number,
-	): Uint8Array {
-		if (horizontal === 1 && vertical === 1) return near
+		out: Uint8Array,
+	): void {
+		if (horizontal === 1 && vertical === 1) {
+			out.set(plane.subarray(nearOffset, nearOffset + width), 0)
+			return
+		}
 		if (horizontal === 1 && vertical === 2) {
-			return Uint8Array.from(
-				{ length: width },
-				(_, index) => (3 * (near[index] ?? 0) + (far[index] ?? 0) + 2) >> 2,
-			)
+			for (let index = 0; index < width; index += 1) {
+				out[index] =
+					(3 * (plane[nearOffset + index] ?? 0) + (plane[farOffset + index] ?? 0) + 2) >> 2
+			}
+			return
 		}
 		if (horizontal === 2 && vertical === 1) {
 			const last = width - 1
-			return Uint8Array.from({ length: width * 2 }, (_, index) => {
-				const sample = index >> 1
-				if (width === 1 || index === 0) return near[0] ?? 0
-				if (index === 2 * last + 1) return near[last] ?? 0
-				if (index === 1) return ((near[0] ?? 0) * 3 + (near[1] ?? 0) + 2) >> 2
-				if (index === 2 * last) return ((near[last - 1] ?? 0) * 3 + (near[last] ?? 0) + 2) >> 2
-				const side = index % 2 === 0 ? sample - 1 : sample + 1
-				return (3 * (near[sample] ?? 0) + 2 + (near[side] ?? 0)) >> 2
-			})
+			const outLen = width * 2
+			if (width === 1) {
+				const v = plane[nearOffset] ?? 0
+				out[0] = v
+				out[1] = v
+				return
+			}
+			out[0] = plane[nearOffset] ?? 0
+			out[1] = ((plane[nearOffset] ?? 0) * 3 + (plane[nearOffset + 1] ?? 0) + 2) >> 2
+			// Preserve stb_image 2.32 penultimate weight for baseline422.jpg parity.
+			for (let sample = 1; sample < last; sample += 1) {
+				const cur = plane[nearOffset + sample] ?? 0
+				const triple = cur * 3 + 2
+				out[sample * 2] = (triple + (plane[nearOffset + sample - 1] ?? 0)) >> 2
+				out[sample * 2 + 1] = (triple + (plane[nearOffset + sample + 1] ?? 0)) >> 2
+			}
+			out[2 * last] =
+				((plane[nearOffset + last - 1] ?? 0) * 3 + (plane[nearOffset + last] ?? 0) + 2) >> 2
+			out[outLen - 1] = plane[nearOffset + last] ?? 0
+			return
 		}
 		if (horizontal === 2 && vertical === 2) {
-			return Uint8Array.from({ length: width * 2 }, (_, index) => {
-				const sample = index === 0 ? 0 : index === 2 * width - 1 ? width - 1 : (index + 1) >> 1
-				const current = 3 * (near[sample] ?? 0) + (far[sample] ?? 0)
-				if (width === 1 || index === 0 || index === 2 * width - 1) return (current + 2) >> 2
-				const previous = 3 * (near[sample - 1] ?? 0) + (far[sample - 1] ?? 0)
-				return index % 2 === 1
-					? (3 * previous + current + 8) >> 4
-					: (3 * current + previous + 8) >> 4
-			})
-		}
-		return Uint8Array.from(
-			{ length: width * horizontal },
-			(_, index) => near[Math.floor(index / horizontal)] ?? 0,
-		)
-	}
-
-	#convertYCbCr(luma: Uint8Array, blue: Uint8Array, red: Uint8Array, width: number): Uint8Array {
-		const samples = new Uint8ClampedArray(width * 3)
-		for (let index = 0; index < width; index += 1) {
-			const y = ((luma[index] ?? 0) << 20) + (1 << 19)
-			const cr = (red[index] ?? 0) - 128
-			const cb = (blue[index] ?? 0) - 128
-			samples[index * 3] = (y + cr * JPEG_YCBCR.red) >> 20
-			samples[index * 3 + 1] =
-				(y - cr * JPEG_YCBCR.green + ((cb * -JPEG_YCBCR.mixed) & 0xffff_0000)) >> 20
-			samples[index * 3 + 2] = (y + cb * JPEG_YCBCR.blue) >> 20
-		}
-		return new Uint8Array(samples.buffer)
-	}
-
-	#computeProduct(left: number, right: number): number {
-		const product = left * right + 128
-		return (product + (product >> 8)) >> 8
-	}
-
-	#convertCMYK(
-		cyan: Uint8Array,
-		magenta: Uint8Array,
-		yellow: Uint8Array,
-		black: Uint8Array,
-		width: number,
-	): Uint8Array {
-		const lines = [cyan, magenta, yellow]
-		return Uint8Array.from({ length: width * 3 }, (_, index) =>
-			this.#computeProduct(
-				lines[index % 3]?.[Math.floor(index / 3)] ?? 0,
-				black[Math.floor(index / 3)] ?? 0,
-			),
-		)
-	}
-
-	#convertYCCK(
-		luma: Uint8Array,
-		blue: Uint8Array,
-		red: Uint8Array,
-		black: Uint8Array,
-		width: number,
-	): Uint8Array {
-		return this.#convertYCbCr(luma, blue, red, width).map((sample, index) =>
-			this.#computeProduct(255 - sample, black[Math.floor(index / 3)] ?? 0),
-		)
-	}
-
-	#computeRow(
-		frame: JPEGFrame,
-		planes: readonly Uint8Array[],
-		tables: JPEGTables,
-		row: number,
-	): Uint8Array {
-		const lines = frame.components.map((component, index) => {
-			const plane = planes[index] ?? new Uint8Array(0)
-			const horizontal = frame.horizontal / component.horizontal
-			const vertical = frame.vertical / component.vertical
-			const [near, far] = this.#computeChromaRows(row, vertical, component.height)
-			const width = Math.floor((frame.width + horizontal - 1) / horizontal)
-			const nearer = plane.subarray(near * component.stride, (near + 1) * component.stride)
-			const farther = plane.subarray(far * component.stride, (far + 1) * component.stride)
-			return this.#resampleChroma(nearer, farther, width, horizontal, vertical)
-		})
-		const [luma = new Uint8Array(0), blue = luma, red = luma, black = luma] = lines
-		if (lines.length === 4) {
-			if (tables.transform === 0 || (tables.transform === undefined && this.#fallback === 'cmyk')) {
-				return this.#convertCMYK(luma, blue, red, black, frame.width)
+			if (width === 1) {
+				const v = (3 * (plane[nearOffset] ?? 0) + (plane[farOffset] ?? 0) + 2) >> 2
+				out[0] = v
+				out[1] = v
+				return
 			}
-			if (tables.transform === 2) {
-				return this.#convertYCCK(luma, blue, red, black, frame.width)
+			const first = 3 * (plane[nearOffset] ?? 0) + (plane[farOffset] ?? 0)
+			out[0] = (first + 2) >> 2
+			let previous = first
+			for (let sample = 1; sample < width; sample += 1) {
+				const current = 3 * (plane[nearOffset + sample] ?? 0) + (plane[farOffset + sample] ?? 0)
+				out[sample * 2 - 1] = (3 * previous + current + 8) >> 4
+				out[sample * 2] = (3 * current + previous + 8) >> 4
+				previous = current
 			}
-			return this.#convertYCbCr(luma, blue, red, frame.width)
+			out[width * 2 - 1] = (previous + 2) >> 2
+			return
 		}
-		const named = frame.components.every(
-			(component, index) => component.id === JPEG_TAGS.rgb[index],
-		)
-		const rgb = lines.length === 3 && (named || (tables.transform === 0 && !tables.jfif))
-		if (lines.length >= 3 && !rgb) return this.#convertYCbCr(luma, blue, red, frame.width)
-		return Uint8Array.from(
-			{ length: frame.width * 3 },
-			(_, index) => lines[lines.length === 3 ? index % 3 : 0]?.[Math.floor(index / 3)] ?? 0,
-		)
+		for (let sample = 0; sample < width; sample += 1) {
+			const v = plane[nearOffset + sample] ?? 0
+			const base = sample * horizontal
+			for (let rep = 0; rep < horizontal; rep += 1) {
+				out[base + rep] = v
+			}
+		}
 	}
 }

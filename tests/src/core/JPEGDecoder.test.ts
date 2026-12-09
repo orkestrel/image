@@ -4,7 +4,10 @@ import { join } from 'node:path'
 import { createJPEGDecoder, isImageError, JPEGDecoder } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
+	buildImageFixtureBadTableJPEG,
 	buildImageFixtureJPEG,
+	buildImageFixtureOverflowJPEG,
+	buildImageFixtureShortProgressiveJPEG,
 	captureImageFixtureError,
 	joinImageFixtureBytes,
 } from '../../setup.js'
@@ -177,5 +180,51 @@ describe('JPEGDecoder', () => {
 			new JPEGDecoder(coeffBomb, { limits: { bytes: 67_108_864 } }).decode(),
 		)
 		expect(isImageError(coeffError) && coeffError.code === 'LIMIT').toBe(true)
+	})
+
+	it('decodes lossless progressive twins bit-identically and drains trailing buffered bits before EOI', () => {
+		const fixtureRoot = join(process.cwd(), 'tests/fixtures/jpeg')
+		const pairs: ReadonlyArray<readonly [string, string]> = [
+			['progressive.jpg', 'baseline.jpg'],
+			['progressive444.jpg', 'baseline444.jpg'],
+			['progressive422.jpg', 'baseline422.jpg'],
+			['progressive420.jpg', 'baseline420.jpg'],
+			['progressive440.jpg', 'baseline440.jpg'],
+			['progressive411.jpg', 'baseline411.jpg'],
+			['progressive410.jpg', 'baseline410.jpg'],
+			['separate.jpg', 'interleaved.jpg'],
+			['grayProgressive.jpg', 'grayQuality.jpg'],
+			['grayBlocksProgressive.jpg', 'grayBlocks.jpg'],
+		]
+		for (const [progressiveFile, baselineFile] of pairs) {
+			const progressive = new JPEGDecoder(
+				new Uint8Array(readFileSync(join(fixtureRoot, progressiveFile))),
+			).decode()
+			const baseline = new JPEGDecoder(
+				new Uint8Array(readFileSync(join(fixtureRoot, baselineFile))),
+			).decode()
+			expect(progressive.samples).toStrictEqual(baseline.samples)
+		}
+
+		// Synthetic 24x8 progressive JPEG whose 1-byte DC refinement scan triggers ended=true on prefetch.
+		const shortProg = buildImageFixtureShortProgressiveJPEG()
+		const decodedShort = new JPEGDecoder(shortProg).decode()
+		// Every block receives +8 DC refinement -> 128 + 8 / 8 = 129 across all 3 blocks (columns 0..23).
+		expect(decodedShort.samples[0]).toBe(129)
+		expect(decodedShort.samples[8 * 3]).toBe(129)
+		expect(decodedShort.samples[16 * 3]).toBe(129)
+	})
+
+	it('prevents 16-bit dequantize overflow and refuses missing DQT, missing DHT, or invalid SOS spectral bounds', () => {
+		// q[0]=300 * DC=200 = 60,000 > 32,767 must clamp to 255 rather than wrapping Int16Array negative.
+		const overflow = buildImageFixtureOverflowJPEG()
+		const decoded = new JPEGDecoder(overflow).decode()
+		expect(decoded.samples.every((sample) => sample === 255)).toBe(true)
+
+		for (const defect of ['dqt', 'dc', 'ac', 'spectral'] as const) {
+			const bad = buildImageFixtureBadTableJPEG(defect)
+			const error = captureImageFixtureError(() => new JPEGDecoder(bad).decode())
+			expect(isImageError(error) && error.code === 'FORMAT').toBe(true)
+		}
 	})
 })
