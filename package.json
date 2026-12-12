@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/image",
-	"version": "0.0.3",
+	"version": "0.0.4",
 	"description": "Bounded-memory image codecs and RGB24 raster operations: PNG, JPEG, GIF, and WebP header inspection, pure-TypeScript deflate, PNG, and JPEG codecs, bicubic and area resampling, browser canvas and ImageBitmap routines, and Node zlib and file codecs.",
 	"keywords": [
 		"browser",
