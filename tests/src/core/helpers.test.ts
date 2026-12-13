@@ -46,6 +46,7 @@ import {
 	buildImageFixtureRaster,
 	buildImageFixtureWebP,
 	captureImageFixtureError,
+	joinImageFixtureBytes,
 	yieldImageFixtureStrips,
 } from '../../setup.js'
 
@@ -171,6 +172,40 @@ describe('core image helpers', () => {
 		expect(readPNGPixels(Uint8Array.of(7, 9), 2, 1, 2, file)).toStrictEqual(
 			Uint8Array.of(7, 7, 7, 9, 9, 9),
 		)
+	})
+
+	it('returns an independently owned stream buffer from readPNGFile for single and multi IDAT PNGs', () => {
+		const raster = buildImageFixtureRaster(4, 3)
+		const singleIDAT = new PNGEncoder(raster).encode()
+		const singleFile = readPNGFile(singleIDAT)
+		expect(singleFile.stream.buffer).not.toBe(singleIDAT.buffer)
+		expect(singleFile.stream.byteOffset).toBe(0)
+		expect(singleFile.stream.byteLength).toBe(singleFile.stream.buffer.byteLength)
+		singleFile.stream.fill(0)
+		expect(new PNGDecoder(singleIDAT).decode()).toStrictEqual(raster)
+
+		const ihdr = new Uint8Array(13)
+		const view = new DataView(ihdr.buffer)
+		view.setUint32(0, raster.width, false)
+		view.setUint32(4, raster.height, false)
+		ihdr[8] = 8
+		ihdr[9] = 2
+		const compressed = readPNGFile(singleIDAT).stream
+		const splitAt = compressed.length >> 1
+		const multiParts = [
+			Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]),
+			buildPNGChunk('IHDR', ihdr),
+			buildPNGChunk('IDAT', compressed.subarray(0, splitAt)),
+			buildPNGChunk('IDAT', compressed.subarray(splitAt)),
+			buildPNGChunk('IEND', new Uint8Array(0)),
+		]
+		const multiIDAT = joinImageFixtureBytes(multiParts)
+		const multiFile = readPNGFile(multiIDAT)
+		expect(multiFile.stream.buffer).not.toBe(multiIDAT.buffer)
+		expect(multiFile.stream.byteOffset).toBe(0)
+		expect(multiFile.stream.byteLength).toBe(multiFile.stream.buffer.byteLength)
+		multiFile.stream.fill(0)
+		expect(new PNGDecoder(multiIDAT).decode()).toStrictEqual(raster)
 	})
 
 	it('streams synchronous and asynchronous PNG strips and respects AbortSignal', async () => {

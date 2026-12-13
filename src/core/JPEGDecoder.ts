@@ -150,69 +150,85 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		const ycbcrBlue = JPEG_YCBCR.blue
 		const ycbcrMixed = JPEG_YCBCR.mixed
 
+		const emptyScratch = new Uint8Array(0)
+		const scratch0 = rowScratch[0] ?? emptyScratch
+		const scratch1 = rowScratch[1] ?? scratch0
+		const scratch2 = rowScratch[2] ?? scratch0
+		const scratch3 = rowScratch[3] ?? scratch0
+		const compHoriz = frame.components.map((component) => frame.horizontal / component.horizontal)
+		const compVert = frame.components.map((component) => frame.vertical / component.vertical)
+		const compSrcWidth = compHoriz.map((horizontal) =>
+			Math.floor((width + horizontal - 1) / horizontal),
+		)
+
 		for (let row = 0; row < height; row += 1) {
 			for (let c = 0; c < compCount; c += 1) {
 				const component = frame.components[c]
 				const plane = planes[c]
 				const scratch = rowScratch[c]
 				if (component === undefined || plane === undefined || scratch === undefined) continue
-				const horizontal = frame.horizontal / component.horizontal
-				const vertical = frame.vertical / component.vertical
-				const [near, far] = this.#computeChromaRows(row, vertical, component.height)
-				const srcWidth = Math.floor((width + horizontal - 1) / horizontal)
-				this.#resampleChromaInto(
-					plane,
-					near * component.stride,
-					far * component.stride,
-					srcWidth,
-					horizontal,
-					vertical,
-					scratch,
-				)
+				const horizontal = compHoriz[c] ?? 1
+				const vertical = compVert[c] ?? 1
+				const srcWidth = compSrcWidth[c] ?? width
+				const compHeight = component.height
+				const compStride = component.stride
+				if (horizontal === 1 && vertical === 1) {
+					const near = row < compHeight ? row : compHeight - 1
+					const nearOffset = near * compStride
+					scratch.set(plane.subarray(nearOffset, nearOffset + srcWidth), 0)
+				} else {
+					const half = vertical >> 1
+					const pos = half + row
+					const wraps = Math.floor(pos / vertical)
+					const later = wraps < compHeight ? wraps : compHeight - 1
+					const earlier = wraps <= 1 ? 0 : wraps - 1 < compHeight ? wraps - 1 : compHeight - 1
+					const laterFirst = pos % vertical >= half
+					const near = laterFirst ? later : earlier
+					const far = laterFirst ? earlier : later
+					this.#resampleChromaInto(
+						plane,
+						near * compStride,
+						far * compStride,
+						srcWidth,
+						horizontal,
+						vertical,
+						scratch,
+					)
+				}
 			}
 			const dstRow = row * width * 3
-			const c0 = rowScratch[0]
-			if (c0 === undefined) continue
 			if (compCount === 1) {
 				for (let x = 0; x < width; x += 1) {
-					const v = c0[x] ?? 0
+					const v = scratch0[x] ?? 0
 					const dst = dstRow + x * 3
 					samples[dst] = v
 					samples[dst + 1] = v
 					samples[dst + 2] = v
 				}
 			} else if (isRGB) {
-				const c1 = rowScratch[1] ?? c0
-				const c2 = rowScratch[2] ?? c0
 				for (let x = 0; x < width; x += 1) {
 					const dst = dstRow + x * 3
-					samples[dst] = c0[x] ?? 0
-					samples[dst + 1] = c1[x] ?? 0
-					samples[dst + 2] = c2[x] ?? 0
+					samples[dst] = scratch0[x] ?? 0
+					samples[dst + 1] = scratch1[x] ?? 0
+					samples[dst + 2] = scratch2[x] ?? 0
 				}
 			} else if (isCMYK) {
-				const c1 = rowScratch[1] ?? c0
-				const c2 = rowScratch[2] ?? c0
-				const c3 = rowScratch[3] ?? c0
 				for (let x = 0; x < width; x += 1) {
-					const k = c3[x] ?? 0
+					const k = scratch3[x] ?? 0
 					const dst = dstRow + x * 3
-					const p0 = (c0[x] ?? 0) * k + 128
-					const p1 = (c1[x] ?? 0) * k + 128
-					const p2 = (c2[x] ?? 0) * k + 128
+					const p0 = (scratch0[x] ?? 0) * k + 128
+					const p1 = (scratch1[x] ?? 0) * k + 128
+					const p2 = (scratch2[x] ?? 0) * k + 128
 					samples[dst] = (p0 + (p0 >> 8)) >> 8
 					samples[dst + 1] = (p1 + (p1 >> 8)) >> 8
 					samples[dst + 2] = (p2 + (p2 >> 8)) >> 8
 				}
 			} else if (isYCCK) {
-				const c1 = rowScratch[1] ?? c0
-				const c2 = rowScratch[2] ?? c0
-				const c3 = rowScratch[3] ?? c0
 				for (let x = 0; x < width; x += 1) {
-					const y = ((c0[x] ?? 0) << 20) + 524_288
-					const cb = (c1[x] ?? 0) - 128
-					const cr = (c2[x] ?? 0) - 128
-					const k = c3[x] ?? 0
+					const y = ((scratch0[x] ?? 0) << 20) + 524_288
+					const cb = (scratch1[x] ?? 0) - 128
+					const cr = (scratch2[x] ?? 0) - 128
+					const k = scratch3[x] ?? 0
 					const rr = (y + cr * ycbcrRed) >> 20
 					const gg = (y - cr * ycbcrGreen + ((cb * -ycbcrMixed) & 0xffff_0000)) >> 20
 					const bb = (y + cb * ycbcrBlue) >> 20
@@ -228,12 +244,10 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 					samples[dst + 2] = (p2 + (p2 >> 8)) >> 8
 				}
 			} else {
-				const c1 = rowScratch[1] ?? c0
-				const c2 = rowScratch[2] ?? c0
 				for (let x = 0; x < width; x += 1) {
-					const y = ((c0[x] ?? 0) << 20) + 524_288
-					const cb = (c1[x] ?? 0) - 128
-					const cr = (c2[x] ?? 0) - 128
+					const y = ((scratch0[x] ?? 0) << 20) + 524_288
+					const cb = (scratch1[x] ?? 0) - 128
+					const cr = (scratch2[x] ?? 0) - 128
 					const rr = (y + cr * ycbcrRed) >> 20
 					const gg = (y - cr * ycbcrGreen + ((cb * -ycbcrMixed) & 0xffff_0000)) >> 20
 					const bb = (y + cb * ycbcrBlue) >> 20
@@ -889,10 +903,39 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		plane: Int16Array,
 		blockOffset: number,
 	): number {
+		const byteLen = bytes.length
 		const zigzag = JPEGDecoder.#zigzag
 		const fastBits = JPEGDecoder.#fastBits
 		const fastShift = 32 - fastBits
 		plane.fill(0, blockOffset, blockOffset + 64)
+		if ((state[2] ?? 0) < 16) {
+			const off = state[0] ?? 0
+			if ((state[4] ?? 0) === 0 && off + 4 <= byteLen) {
+				const b0 = bytes[off] ?? 0
+				const b1 = bytes[off + 1] ?? 0
+				const b2 = bytes[off + 2] ?? 0
+				const b3 = bytes[off + 3] ?? 0
+				if (b0 !== 0xff && b1 !== 0xff && b2 !== 0xff && b3 !== 0xff) {
+					const c0 = state[2] ?? 0
+					const buf0 = (state[1] ?? 0) >>> 0
+					const buf1 = (buf0 | (b0 << (24 - c0))) >>> 0
+					const c1 = c0 + 8
+					const buf2 = (buf1 | (b1 << (24 - c1))) >>> 0
+					const c2 = c1 + 8
+					const buf3 = c2 <= 24 ? (buf2 | (b2 << (24 - c2))) >>> 0 : buf2
+					const c3 = c2 <= 24 ? c2 + 8 : c2
+					const buf4 = c3 <= 24 ? (buf3 | (b3 << (24 - c3))) >>> 0 : buf3
+					const c4 = c3 <= 24 ? c3 + 8 : c3
+					state[0] = off + (c2 <= 24 ? (c3 <= 24 ? 4 : 3) : 2)
+					state[1] = buf4
+					state[2] = c4
+				} else {
+					this.#fillBitsInPlace(bytes, state)
+				}
+			} else {
+				this.#fillBitsInPlace(bytes, state)
+			}
+		}
 		const size = this.#decodeHuffmanInPlace(bytes, state, dc)
 		if (size < 0 || size > 15) {
 			throw new ImageError('JPEG block holds an undefined DC Huffman code.', {
@@ -910,27 +953,74 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		}
 		plane[blockOffset] = value
 		const acCombined = ac.combined
+		let offset = state[0] ?? 0
+		let buffer = (state[1] ?? 0) >>> 0
+		let count = state[2] ?? 0
+		let ended = state[4] ?? 0
 		let position = 1
 		for (let step = 0; step < 64; step += 1) {
-			if ((state[2] ?? 0) < 16) this.#fillBitsInPlace(bytes, state)
-			const buffer = (state[1] ?? 0) >>> 0
-			const count = state[2] ?? 0
+			if (count < 16) {
+				if (ended === 0 && offset + 4 <= byteLen) {
+					const b0 = bytes[offset] ?? 0
+					const b1 = bytes[offset + 1] ?? 0
+					const b2 = bytes[offset + 2] ?? 0
+					const b3 = bytes[offset + 3] ?? 0
+					if (b0 !== 0xff && b1 !== 0xff && b2 !== 0xff && b3 !== 0xff) {
+						buffer = (buffer | (b0 << (24 - count))) >>> 0
+						count += 8
+						buffer = (buffer | (b1 << (24 - count))) >>> 0
+						count += 8
+						offset += 2
+						if (count <= 24) {
+							buffer = (buffer | (b2 << (24 - count))) >>> 0
+							count += 8
+							offset += 1
+							if (count <= 24) {
+								buffer = (buffer | (b3 << (24 - count))) >>> 0
+								count += 8
+								offset += 1
+							}
+						}
+					} else {
+						state[0] = offset
+						state[1] = buffer
+						state[2] = count
+						this.#fillBitsInPlace(bytes, state)
+						offset = state[0] ?? 0
+						buffer = (state[1] ?? 0) >>> 0
+						count = state[2] ?? 0
+						ended = state[4] ?? 0
+					}
+				} else {
+					state[0] = offset
+					state[1] = buffer
+					state[2] = count
+					this.#fillBitsInPlace(bytes, state)
+					offset = state[0] ?? 0
+					buffer = (state[1] ?? 0) >>> 0
+					count = state[2] ?? 0
+					ended = state[4] ?? 0
+				}
+			}
 			const fast = acCombined[buffer >>> fastShift] ?? 0
 			if (fast !== 0) {
 				const length = fast & 15
 				if (length > count) {
 					throw new ImageError('JPEG stream ended inside an AC Huffman code.', {
 						code: 'FORMAT',
-						context: { offset: state[0] ?? 0 },
+						context: { offset },
 					})
 				}
 				const runZeros = (fast >> 4) & 15
 				const zig = zigzag[position + runZeros] ?? 63
 				plane[blockOffset + zig] = fast >> 8
 				position += runZeros + 1
-				state[1] = (buffer << length) >>> 0
-				state[2] = count - length
+				buffer = (buffer << length) >>> 0
+				count -= length
 			} else {
+				state[0] = offset
+				state[1] = buffer
+				state[2] = count
 				const symbol = this.#decodeHuffmanInPlace(bytes, state, ac)
 				if (symbol < 0) {
 					throw new ImageError('JPEG block holds an undefined AC Huffman code.', {
@@ -940,6 +1030,10 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 				}
 				const mag = symbol & 15
 				if (mag === 0) {
+					offset = state[0] ?? 0
+					buffer = (state[1] ?? 0) >>> 0
+					count = state[2] ?? 0
+					ended = state[4] ?? 0
 					if (symbol !== 0xf0) break
 					position += 16
 				} else {
@@ -947,10 +1041,17 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 					const zig = zigzag[position + runZeros] ?? 63
 					plane[blockOffset + zig] = this.#receiveBitsInPlace(bytes, state, mag)
 					position += runZeros + 1
+					offset = state[0] ?? 0
+					buffer = (state[1] ?? 0) >>> 0
+					count = state[2] ?? 0
+					ended = state[4] ?? 0
 				}
 			}
 			if (position >= 64) break
 		}
+		state[0] = offset
+		state[1] = buffer
+		state[2] = count
 		return value
 	}
 
@@ -1490,18 +1591,6 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 			}
 		}
 		return plane
-	}
-
-	#computeChromaRows(
-		row: number,
-		vertical: number,
-		height: number,
-	): readonly [near: number, far: number] {
-		const half = vertical >> 1
-		const wraps = Math.floor((half + row) / vertical)
-		const later = Math.min(wraps, height - 1)
-		const earlier = Math.min(Math.max(wraps - 1, 0), height - 1)
-		return (half + row) % vertical >= half ? [later, earlier] : [earlier, later]
 	}
 
 	#resampleChromaInto(

@@ -58,6 +58,13 @@ export function inflateNative(
 			bytes,
 			options?.limit !== undefined ? { maxOutputLength: options.limit } : undefined,
 		)
+		if (
+			buffer.byteOffset === 0 &&
+			buffer.byteLength === buffer.buffer.byteLength &&
+			buffer.buffer instanceof ArrayBuffer
+		) {
+			return new Uint8Array(buffer.buffer)
+		}
 		const output = new Uint8Array(buffer.length)
 		output.set(buffer)
 		return output
@@ -104,6 +111,13 @@ export function inflateNativeRaw(
 			bytes,
 			options?.limit !== undefined ? { maxOutputLength: options.limit } : undefined,
 		)
+		if (
+			buffer.byteOffset === 0 &&
+			buffer.byteLength === buffer.buffer.byteLength &&
+			buffer.buffer instanceof ArrayBuffer
+		) {
+			return new Uint8Array(buffer.buffer)
+		}
 		const output = new Uint8Array(buffer.length)
 		output.set(buffer)
 		return output
@@ -150,6 +164,13 @@ export function deflateNative(
 			bytes,
 			options?.level !== undefined ? { level: options.level } : undefined,
 		)
+		if (
+			buffer.byteOffset === 0 &&
+			buffer.byteLength === buffer.buffer.byteLength &&
+			buffer.buffer instanceof ArrayBuffer
+		) {
+			return new Uint8Array(buffer.buffer)
+		}
 		const output = new Uint8Array(buffer.length)
 		output.set(buffer)
 		return output
@@ -190,6 +211,13 @@ export function deflateNativeRaw(
 			bytes,
 			options?.level !== undefined ? { level: options.level } : undefined,
 		)
+		if (
+			buffer.byteOffset === 0 &&
+			buffer.byteLength === buffer.buffer.byteLength &&
+			buffer.buffer instanceof ArrayBuffer
+		) {
+			return new Uint8Array(buffer.buffer)
+		}
 		const output = new Uint8Array(buffer.length)
 		output.set(buffer)
 		return output

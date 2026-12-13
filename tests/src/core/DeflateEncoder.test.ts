@@ -1,7 +1,8 @@
-import { deflateSync } from 'node:zlib'
+import { createHash } from 'node:crypto'
+import { deflateSync, inflateSync } from 'node:zlib'
 import { createDeflateEncoder, DeflateEncoder, InflateDecoder } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildImageFixtureRaster } from '../../setup.js'
+import { buildImageFixtureRaster, inspectImageFixtureDeflateHeader } from '../../setup.js'
 
 describe('DeflateEncoder', () => {
 	it('encodes stored blocks with BFINAL bit controlled by final parameter', () => {
@@ -35,5 +36,43 @@ describe('DeflateEncoder', () => {
 		const nativeZlib = deflateSync(payload, { level: 6 })
 		expect(new InflateDecoder(ours).decompress()).toStrictEqual(payload)
 		expect(ours.length).toBeLessThanOrEqual(Math.ceil(nativeZlib.length * 1.05))
+	})
+
+	it('pins deterministic output digests and enforces 15-bit literal and 7-bit code-length limits', () => {
+		const rasterBytes = buildImageFixtureRaster(16, 12).samples
+		const rasterCompressed = new DeflateEncoder(rasterBytes).compress()
+		expect(createHash('sha256').update(rasterCompressed).digest('hex')).toBe(
+			'6a8ec10f7cb65cc15fefdcb286e2947d69b31a486effbb0819e9ee216b4b5519',
+		)
+		expect(new Uint8Array(inflateSync(rasterCompressed))).toStrictEqual(rasterBytes)
+		expect(new InflateDecoder(rasterCompressed).decompress()).toStrictEqual(rasterBytes)
+
+		const skewed = new Uint8Array(63_000)
+		let seed = 0x13579bdf
+		for (let i = 0; i < skewed.length; i += 3) {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+			const x = (seed >>> 16) / 65536
+			const u = Math.min(20, Math.floor(x ** 8 * 20) + 1)
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+			const v = ((seed >>> 16) & 127) + 128
+			skewed[i] = 0
+			skewed[i + 1] = u
+			skewed[i + 2] = v
+		}
+		for (let k = 0; k < 28; k += 1) {
+			skewed[skewed.length - 1 - k * 3] = 21 + k
+		}
+		const skewedCompressed = new DeflateEncoder(skewed).compress()
+		expect(createHash('sha256').update(skewedCompressed).digest('hex')).toBe(
+			'999b7490e24a01f7041be90e0ee94c1628629cd546f25f97f6cfdae5ab507f75',
+		)
+		const header = inspectImageFixtureDeflateHeader(skewedCompressed)
+		expect(header.btype).toBe(2)
+		expect(header.maxLit).toBe(15)
+		expect(header.maxCl).toBeLessThanOrEqual(7)
+		expect(header.maxCl).toBe(7)
+		expect(header.kraftLit).toBe(32_768)
+		expect(new Uint8Array(inflateSync(skewedCompressed))).toStrictEqual(skewed)
+		expect(new InflateDecoder(skewedCompressed).decompress()).toStrictEqual(skewed)
 	})
 })

@@ -27,11 +27,17 @@ import { computeAdler32 } from './helpers.js'
  * ```
  */
 export class DeflateEncoder implements DeflateEncoderInterface {
-	static readonly #fixedLitCodes: Uint32Array = DeflateEncoder.#buildCodeStatic(
+	static readonly #fixedLitCodes: Uint32Array = DeflateEncoder.#buildCodeInto(
 		DEFLATE_FIXED_LITERAL_LENGTHS,
+		new Uint32Array(DEFLATE_FIXED_LITERAL_LENGTHS.length),
+		new Uint16Array(16),
+		new Uint32Array(16),
 	)
-	static readonly #fixedDistCodes: Uint32Array = DeflateEncoder.#buildCodeStatic(
+	static readonly #fixedDistCodes: Uint32Array = DeflateEncoder.#buildCodeInto(
 		DEFLATE_FIXED_DISTANCE_LENGTHS,
+		new Uint32Array(DEFLATE_FIXED_DISTANCE_LENGTHS.length),
+		new Uint16Array(16),
+		new Uint32Array(16),
 	)
 	static readonly #fixedLitLengths: Uint8Array = Uint8Array.from(DEFLATE_FIXED_LITERAL_LENGTHS)
 	static readonly #fixedDistLengths: Uint8Array = Uint8Array.from(DEFLATE_FIXED_DISTANCE_LENGTHS)
@@ -55,6 +61,29 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 	static readonly #lengthSym: Uint8Array = DeflateEncoder.#buildLengthSym()
 	static readonly #distSymLow: Uint8Array = DeflateEncoder.#buildDistSymLow()
 	static readonly #distSymHigh: Uint8Array = DeflateEncoder.#buildDistSymHigh()
+	static readonly #packageBits = 15
+	static readonly #literalCount = 257 + DEFLATE_LENGTH_CODES.length
+	static readonly #symbolCap = DEFLATE_FIXED_LITERAL_LENGTHS.length
+	static readonly #levelWidth = DeflateEncoder.#symbolCap * 2
+	static readonly #leafOrder = new Int16Array(DeflateEncoder.#literalCount)
+	static readonly #levelWeights = new Float64Array(
+		DeflateEncoder.#packageBits * DeflateEncoder.#levelWidth,
+	)
+	static readonly #levelSymbols = new Int16Array(
+		DeflateEncoder.#packageBits * DeflateEncoder.#levelWidth,
+	)
+	static readonly #levelLeft = new Int16Array(
+		DeflateEncoder.#packageBits * DeflateEncoder.#levelWidth,
+	)
+	static readonly #levelRight = new Int16Array(
+		DeflateEncoder.#packageBits * DeflateEncoder.#levelWidth,
+	)
+	static readonly #levelLens = new Int16Array(DeflateEncoder.#packageBits)
+	static readonly #pkgWeights = new Float64Array(DeflateEncoder.#symbolCap)
+	static readonly #pkgLeft = new Int16Array(DeflateEncoder.#symbolCap)
+	static readonly #pkgRight = new Int16Array(DeflateEncoder.#symbolCap)
+	static readonly #queueA = new Int16Array(DeflateEncoder.#levelWidth)
+	static readonly #queueB = new Int16Array(DeflateEncoder.#levelWidth)
 
 	readonly #bytes: Uint8Array
 
@@ -125,6 +154,14 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		const litCounts = new Uint32Array(286)
 		const distCounts = new Uint32Array(30)
 		const clCounts = new Uint32Array(19)
+		const litLengths = new Uint8Array(286)
+		const distLengths = new Uint8Array(30)
+		const clLengths = new Uint8Array(19)
+		const litCodes = new Uint32Array(286)
+		const distCodes = new Uint32Array(30)
+		const clCodes = new Uint32Array(19)
+		const codeCounts = new Uint16Array(16)
+		const codeNext = new Uint32Array(16)
 		const combinedLengths = new Uint8Array(286 + 30)
 		const rle = new Uint16Array(286 + 30)
 
@@ -242,9 +279,13 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 				extraBits +
 				this.#computeBits(litCounts, fixedLitLengths) +
 				this.#computeBits(distCounts, fixedDistLengths)
-			const litLengths = this.#buildLengths(litCounts, 15)
-			const distLengths =
-				distCount > 0 ? this.#buildLengths(distCounts, 15) : this.#singleZeroLength(30)
+			this.#buildLengthsInto(litCounts, 15, litLengths)
+			if (distCount > 0) {
+				this.#buildLengthsInto(distCounts, 15, distLengths)
+			} else {
+				distLengths.fill(0)
+				distLengths[0] = 1
+			}
 
 			let hlit = 257
 			for (let s = 285; s >= 257; s -= 1) {
@@ -272,7 +313,7 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 				else if (sym === 17) rleExtraBits += 3
 				else if (sym === 18) rleExtraBits += 7
 			}
-			const clLengths = this.#buildLengths(clCounts, 7)
+			this.#buildLengthsInto(clCounts, 7, clLengths)
 			let hclen = 4
 			for (let rank = 18; rank >= 4; rank -= 1) {
 				if ((clLengths[codeOrder[rank] ?? 0] ?? 0) > 0) {
@@ -324,13 +365,13 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 			} else {
 				const useDynamic = dynamicBits < fixedBits
 				const activeLitCodes = useDynamic
-					? DeflateEncoder.#buildCodeStatic(litLengths)
+					? DeflateEncoder.#buildCodeInto(litLengths, litCodes, codeCounts, codeNext)
 					: fixedLitCodes
 				const activeDistCodes = useDynamic
-					? DeflateEncoder.#buildCodeStatic(distLengths)
+					? DeflateEncoder.#buildCodeInto(distLengths, distCodes, codeCounts, codeNext)
 					: fixedDistCodes
 				if (useDynamic) {
-					const clCodes = DeflateEncoder.#buildCodeStatic(clLengths)
+					DeflateEncoder.#buildCodeInto(clLengths, clCodes, codeCounts, codeNext)
 					bitBuf |= ((isFinal ? 1 : 0) | 4) << bitCount
 					bitCount += 3
 					bitBuf |= (hlit - 257) << bitCount
@@ -507,18 +548,24 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		return (((octets & 0xff00) >>> 8) | ((octets & 0x00ff) << 8)) >>> (16 - bits)
 	}
 
-	static #buildCodeStatic(lengths: ArrayLike<number>): Uint32Array {
+	static #buildCodeInto(
+		lengths: ArrayLike<number>,
+		table: Uint32Array,
+		counts: Uint16Array,
+		nextCode: Uint32Array,
+	): Uint32Array {
 		const len = lengths.length
-		const counts = new Uint16Array(16)
+		counts.fill(0)
 		for (let symbol = 0; symbol < len; symbol += 1) {
 			const bits = lengths[symbol] ?? 0
 			if (bits > 0 && bits < 16) counts[bits] = (counts[bits] ?? 0) + 1
 		}
-		const nextCode = new Uint32Array(16)
+		nextCode[0] = 0
+		nextCode[1] = 0
 		for (let bits = 2; bits < 16; bits += 1) {
 			nextCode[bits] = ((nextCode[bits - 1] ?? 0) + (counts[bits - 1] ?? 0)) << 1
 		}
-		const table = new Uint32Array(len)
+		table.fill(0)
 		for (let symbol = 0; symbol < len; symbol += 1) {
 			const bits = lengths[symbol] ?? 0
 			if (bits > 0) {
@@ -576,12 +623,6 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		return map
 	}
 
-	#singleZeroLength(length: number): Uint8Array {
-		const out = new Uint8Array(length)
-		out[0] = 1
-		return out
-	}
-
 	#encodeStored(bytes: Uint8Array, final: boolean): Uint8Array<ArrayBuffer> {
 		if (bytes.length === 0) return Uint8Array.of(final ? 1 : 0, 0, 0, 0xff, 0xff)
 		const blockSize = DEFLATE_BLOCK
@@ -603,72 +644,106 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		return output
 	}
 
-	#mergeLevel(
-		leaves: ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>,
-		levels: ReadonlyArray<
-			ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>
-		>,
-		remaining: number,
-	): ReadonlyArray<
-		ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>
-	> {
-		if (remaining <= 0) return levels
-		const previous = levels.at(-1) ?? leaves
-		const pairCount = Math.floor(previous.length / 2)
-		const packages = Array.from({ length: pairCount }, (_, pair) => {
-			const left = previous[pair * 2]
-			const right = previous[pair * 2 + 1]
-			return [(left?.[0] ?? 0) + (right?.[0] ?? 0), -1, pair * 2, pair * 2 + 1] as const
-		})
-		const merged = [...leaves, ...packages].toSorted(
-			(left, right) => left[0] - right[0] || (left[1] >= 0 ? 0 : 1) - (right[1] >= 0 ? 0 : 1),
-		)
-		return this.#mergeLevel(leaves, [...levels, merged], remaining - 1)
-	}
-
-	#expandLevel(
-		levels: ReadonlyArray<
-			ReadonlyArray<readonly [weight: number, symbol: number, left: number, right: number]>
-		>,
-		depth: number,
-		indices: readonly number[],
-		lengths: Uint8Array,
-	): void {
-		const row = levels[depth] ?? []
-		const children: number[] = []
-		for (let i = 0; i < indices.length; i += 1) {
-			const entry = row[indices[i] ?? 0]
-			if (entry === undefined) continue
-			if (entry[1] >= 0) {
-				lengths[entry[1]] = (lengths[entry[1]] ?? 0) + 1
-			} else if (depth > 0) {
-				children.push(entry[2], entry[3])
+	#buildLengthsInto(counts: ArrayLike<number>, limit: number, out: Uint8Array): void {
+		const len = counts.length
+		out.fill(0)
+		const leafOrder = DeflateEncoder.#leafOrder
+		const levelWeights = DeflateEncoder.#levelWeights
+		const levelSymbols = DeflateEncoder.#levelSymbols
+		const levelLeft = DeflateEncoder.#levelLeft
+		const levelRight = DeflateEncoder.#levelRight
+		const levelLens = DeflateEncoder.#levelLens
+		const pkgWeights = DeflateEncoder.#pkgWeights
+		const pkgLeft = DeflateEncoder.#pkgLeft
+		const pkgRight = DeflateEncoder.#pkgRight
+		const queueA = DeflateEncoder.#queueA
+		const queueB = DeflateEncoder.#queueB
+		let leafCount = 0
+		for (let symbol = 0; symbol < len; symbol += 1) {
+			if ((counts[symbol] ?? 0) > 0) {
+				leafOrder[leafCount] = symbol
+				leafCount += 1
 			}
 		}
-		if (depth > 0 && children.length > 0) {
-			this.#expandLevel(levels, depth - 1, children, lengths)
-		}
-	}
-
-	#buildLengths(counts: ArrayLike<number>, limit: number): Uint8Array {
-		const len = counts.length
-		const leafOrder: number[] = []
-		for (let symbol = 0; symbol < len; symbol += 1) {
-			if ((counts[symbol] ?? 0) > 0) leafOrder.push(symbol)
-		}
-		if (leafOrder.length === 0) return new Uint8Array(len)
-		if (leafOrder.length === 1) {
-			const out = new Uint8Array(len)
+		if (leafCount === 0) return
+		if (leafCount === 1) {
 			out[leafOrder[0] ?? 0] = 1
-			return out
+			return
 		}
-		leafOrder.sort((left, right) => (counts[left] ?? 0) - (counts[right] ?? 0) || left - right)
-		const leaves = leafOrder.map((symbol) => [counts[symbol] ?? 0, symbol, -1, -1] as const)
-		const levels = this.#mergeLevel(leaves, [leaves], limit - 1)
-		const selected = Array.from({ length: 2 * leafOrder.length - 2 }, (_, index) => index)
-		const out = new Uint8Array(len)
-		this.#expandLevel(levels, levels.length - 1, selected, out)
-		return out
+		leafOrder
+			.subarray(0, leafCount)
+			.sort((left, right) => (counts[left] ?? 0) - (counts[right] ?? 0) || left - right)
+		for (let i = 0; i < leafCount; i += 1) {
+			const symbol = leafOrder[i] ?? 0
+			levelWeights[i] = counts[symbol] ?? 0
+			levelSymbols[i] = symbol
+			levelLeft[i] = -1
+			levelRight[i] = -1
+		}
+		levelLens[0] = leafCount
+		const width = DeflateEncoder.#levelWidth
+		for (let level = 1; level < limit; level += 1) {
+			const prevBase = (level - 1) * width
+			const prevLen = levelLens[level - 1] ?? 0
+			const pairCount = prevLen >> 1
+			for (let pair = 0; pair < pairCount; pair += 1) {
+				const lIdx = pair * 2
+				const rIdx = lIdx + 1
+				pkgWeights[pair] =
+					(levelWeights[prevBase + lIdx] ?? 0) + (levelWeights[prevBase + rIdx] ?? 0)
+				pkgLeft[pair] = lIdx
+				pkgRight[pair] = rIdx
+			}
+			const dstBase = level * width
+			const mergedLen = leafCount + pairCount
+			let li = 0
+			let pi = 0
+			for (let dst = 0; dst < mergedLen; dst += 1) {
+				if (
+					li < leafCount &&
+					(pi >= pairCount || (levelWeights[li] ?? 0) <= (pkgWeights[pi] ?? 0))
+				) {
+					levelWeights[dstBase + dst] = levelWeights[li] ?? 0
+					levelSymbols[dstBase + dst] = levelSymbols[li] ?? 0
+					levelLeft[dstBase + dst] = -1
+					levelRight[dstBase + dst] = -1
+					li += 1
+				} else {
+					levelWeights[dstBase + dst] = pkgWeights[pi] ?? 0
+					levelSymbols[dstBase + dst] = -1
+					levelLeft[dstBase + dst] = pkgLeft[pi] ?? 0
+					levelRight[dstBase + dst] = pkgRight[pi] ?? 0
+					pi += 1
+				}
+			}
+			levelLens[level] = mergedLen
+		}
+		const topDepth = limit - 1
+		const initLen = 2 * leafCount - 2
+		const initQueue = (topDepth & 1) === 0 ? queueA : queueB
+		for (let i = 0; i < initLen; i += 1) {
+			initQueue[i] = i
+		}
+		let queueLen = initLen
+		for (let depth = topDepth; depth >= 0; depth -= 1) {
+			const rowBase = depth * width
+			const cur = (depth & 1) === 0 ? queueA : queueB
+			const next = (depth & 1) === 0 ? queueB : queueA
+			let nextLen = 0
+			for (let i = 0; i < queueLen; i += 1) {
+				const idx = cur[i] ?? 0
+				const sym = levelSymbols[rowBase + idx] ?? -1
+				if (sym >= 0) {
+					out[sym] = (out[sym] ?? 0) + 1
+				} else if (depth > 0) {
+					next[nextLen] = levelLeft[rowBase + idx] ?? 0
+					next[nextLen + 1] = levelRight[rowBase + idx] ?? 0
+					nextLen += 2
+				}
+			}
+			if (nextLen === 0) break
+			queueLen = nextLen
+		}
 	}
 
 	#encodeLengthsInto(lengths: Uint8Array, length: number, encoded: Uint16Array): number {

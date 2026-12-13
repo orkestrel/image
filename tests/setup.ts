@@ -1,5 +1,5 @@
 import type { Raster } from '@src/core'
-import { buildPNGChunk, DeflateEncoder, PNG_SIGNATURE } from '@src/core'
+import { buildPNGChunk, DEFLATE_CODE_ORDER, DeflateEncoder, PNG_SIGNATURE } from '@src/core'
 
 /**
  * Builds a deterministic RGB24 gradient raster for codec and transform tests.
@@ -733,4 +733,107 @@ export function buildImageFixtureBadTableJPEG(
 		Uint8Array.of(0x00),
 		Uint8Array.of(0xff, 0xd9),
 	])
+}
+
+/**
+ * Parses the dynamic Huffman header of an RFC 1950 zlib stream to report block type, code-length bounds, and Kraft sum.
+ *
+ * @param compressed - Complete RFC 1950 zlib byte stream
+ * @returns Block type, maximum literal/length bits, maximum code-length bits, and 15-bit Kraft sum
+ */
+export function inspectImageFixtureDeflateHeader(compressed: Uint8Array): {
+	readonly btype: number
+	readonly maxLit: number
+	readonly maxCl: number
+	readonly kraftLit: number
+} {
+	const cursor = { bit: 17 }
+	let btype = 0
+	for (let i = 0; i < 2; i += 1) {
+		btype |= (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1) << i
+		cursor.bit += 1
+	}
+	let hlitRaw = 0
+	for (let i = 0; i < 5; i += 1) {
+		hlitRaw |= (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1) << i
+		cursor.bit += 1
+	}
+	let hdistRaw = 0
+	for (let i = 0; i < 5; i += 1) {
+		hdistRaw |= (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1) << i
+		cursor.bit += 1
+	}
+	let hclenRaw = 0
+	for (let i = 0; i < 4; i += 1) {
+		hclenRaw |= (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1) << i
+		cursor.bit += 1
+	}
+	const hlit = hlitRaw + 257
+	const hdist = hdistRaw + 1
+	const hclen = hclenRaw + 4
+	const clLen = new Array<number>(19).fill(0)
+	for (let idx = 0; idx < hclen; idx += 1) {
+		let val = 0
+		for (let i = 0; i < 3; i += 1) {
+			val |= (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1) << i
+			cursor.bit += 1
+		}
+		clLen[DEFLATE_CODE_ORDER[idx] ?? 0] = val
+	}
+	const maxCl = clLen.reduce((best, len) => Math.max(best, len), 0)
+	const blCount = new Array<number>(maxCl + 1).fill(0)
+	for (const len of clLen) {
+		if (len > 0) blCount[len] = (blCount[len] ?? 0) + 1
+	}
+	const nextCode = new Array<number>(maxCl + 1).fill(0)
+	for (let bits = 2; bits <= maxCl; bits += 1) {
+		nextCode[bits] = ((nextCode[bits - 1] ?? 0) + (blCount[bits - 1] ?? 0)) << 1
+	}
+	const codeMap = new Map<string, number>()
+	for (let sym = 0; sym < clLen.length; sym += 1) {
+		const bits = clLen[sym] ?? 0
+		if (bits > 0) {
+			const code = nextCode[bits] ?? 0
+			nextCode[bits] = code + 1
+			codeMap.set(`${bits}:${code}`, sym)
+		}
+	}
+	const allLens: number[] = []
+	const totalSyms = hlit + hdist
+	for (let iter = 0; iter < totalSyms && allLens.length < totalSyms; iter += 1) {
+		let code = 0
+		let sym = -1
+		for (let bits = 1; bits <= maxCl && sym < 0; bits += 1) {
+			code = (code << 1) | (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1)
+			cursor.bit += 1
+			const found = codeMap.get(`${bits}:${code}`)
+			if (found !== undefined) {
+				sym = found
+			}
+		}
+		if (sym < 16) {
+			allLens.push(sym)
+		} else if (sym === 16) {
+			let rep = 0
+			for (let i = 0; i < 2; i += 1) {
+				rep |= (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1) << i
+				cursor.bit += 1
+			}
+			const prev = allLens[allLens.length - 1] ?? 0
+			for (let i = 0; i < 3 + rep; i += 1) allLens.push(prev)
+		} else {
+			const extraBits = sym === 17 ? 3 : 7
+			const baseRep = sym === 17 ? 3 : 11
+			let rep = 0
+			for (let i = 0; i < extraBits; i += 1) {
+				rep |= (((compressed[cursor.bit >> 3] ?? 0) >> (cursor.bit & 7)) & 1) << i
+				cursor.bit += 1
+			}
+			for (let i = 0; i < baseRep + rep; i += 1) allLens.push(0)
+		}
+	}
+	const litLens = allLens.slice(0, hlit)
+	const maxLit = litLens.reduce((best, len) => Math.max(best, len), 0)
+	const kraftLit = litLens.reduce((sum, len) => (len > 0 ? sum + 2 ** (15 - len) : sum), 0)
+	return { btype, maxLit, maxCl, kraftLit }
 }

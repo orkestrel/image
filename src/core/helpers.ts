@@ -972,7 +972,7 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 			context: { tag: 'CgBI' },
 		})
 	}
-	const ordered = chunks.filter((chunk) => chunk.tag !== 'CgBI')
+	const ordered = hasCgBI ? chunks.filter((chunk) => chunk.tag !== 'CgBI') : chunks
 	const first = ordered[0]
 	if (first === undefined || first.tag !== 'IHDR') {
 		throw new ImageError(`The PNG file opens with "${first?.tag ?? ''}", not IHDR.`, {
@@ -989,6 +989,8 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 	let lastIDAT = -1
 	let paletteCount = 0
 	let latestPalette = 0
+	let idatCount = 0
+	let streamLength = 0
 	for (let index = 0; index < ordered.length; index += 1) {
 		entriesBefore[index] = latestPalette
 		const chunk = ordered[index]
@@ -1000,84 +1002,101 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 			if (firstIDAT === -1) firstIDAT = index
 			if (firstData === -1 && chunk.length > 0) firstData = index
 			lastIDAT = index
+			idatCount += 1
+			streamLength += chunk.length
 		}
 	}
 	const foundFirstData = firstData
 	const foundFirstIDAT = firstIDAT
 	const foundLastIDAT = lastIDAT
 	const foundPaletteCount = paletteCount
-	const faults = ordered.flatMap((chunk, index): readonly string[] => {
+	const faults: string[] = []
+	for (let index = 0; index < ordered.length; index += 1) {
+		const chunk = ordered[index]
+		if (chunk === undefined) continue
 		const paletteEntries = entriesBefore[index] ?? 0
-		if (chunk.tag === 'IHDR')
-			return index === 0 ? [] : [`a second IHDR chunk at byte ${chunk.offset}`]
-		if (chunk.tag === 'PLTE') {
+		const tag = chunk.tag
+		if (tag === 'IHDR') {
+			if (index !== 0) faults.push(`a second IHDR chunk at byte ${chunk.offset}`)
+		} else if (tag === 'PLTE') {
 			const invalidLen =
 				chunk.length > 768 || chunk.length % 3 !== 0 || (strict && chunk.length === 0)
 			if (invalidLen) {
-				return [`a PLTE chunk of ${chunk.length} bytes, not a valid multiple of 3 up to 768`]
+				faults.push(`a PLTE chunk of ${chunk.length} bytes, not a valid multiple of 3 up to 768`)
+			} else if (strict && foundPaletteCount > 1) {
+				faults.push('multiple PLTE chunks in strict mode')
+			} else if (strict && foundFirstIDAT !== -1 && index > foundFirstIDAT) {
+				faults.push('a PLTE chunk after IDAT')
+			} else if (strict && (header.color === 0 || header.color === 4)) {
+				faults.push(`a PLTE chunk for grayscale colour type ${header.color}`)
 			}
-			if (strict && foundPaletteCount > 1) return ['multiple PLTE chunks in strict mode']
-			if (strict && foundFirstIDAT !== -1 && index > foundFirstIDAT)
-				return ['a PLTE chunk after IDAT']
-			if (strict && (header.color === 0 || header.color === 4)) {
-				return [`a PLTE chunk for grayscale colour type ${header.color}`]
+		} else if (tag === 'tRNS') {
+			if (foundFirstData !== -1 && index > foundFirstData) {
+				faults.push('a tRNS chunk after image data')
+			} else if (indexed) {
+				if (paletteEntries === 0) {
+					faults.push('a tRNS chunk before PLTE')
+				} else if (chunk.length > paletteEntries) {
+					faults.push(
+						`a tRNS chunk of ${chunk.length} values for ${paletteEntries} palette entries`,
+					)
+				}
+			} else if (channels % 2 === 0) {
+				faults.push('a tRNS chunk beside an alpha channel')
+			} else if (chunk.length !== channels * 2) {
+				faults.push(`a tRNS chunk of ${chunk.length} bytes for ${channels} channels`)
 			}
-			return []
-		}
-		if (chunk.tag === 'tRNS') {
-			if (foundFirstData !== -1 && index > foundFirstData) return ['a tRNS chunk after image data']
-			if (indexed) {
-				return paletteEntries === 0
-					? ['a tRNS chunk before PLTE']
-					: chunk.length > paletteEntries
-						? [`a tRNS chunk of ${chunk.length} values for ${paletteEntries} palette entries`]
-						: []
+		} else if (tag === 'IDAT') {
+			if (indexed && paletteEntries === 0) {
+				faults.push('palette image data before any PLTE entry')
+			} else if (chunk.length > PNG_SAMPLE_LIMIT) {
+				faults.push(`an IDAT chunk of ${chunk.length} bytes past ${PNG_SAMPLE_LIMIT}`)
 			}
-			return channels % 2 === 0
-				? ['a tRNS chunk beside an alpha channel']
-				: chunk.length !== channels * 2
-					? [`a tRNS chunk of ${chunk.length} bytes for ${channels} channels`]
-					: []
+		} else if (tag === 'IEND') {
+			if (foundFirstData === -1) faults.push('no IDAT chunk holding image data')
+		} else if (strict && foundFirstIDAT !== -1 && index > foundFirstIDAT && index < foundLastIDAT) {
+			faults.push(`non-consecutive IDAT chunks interrupted by "${tag}"`)
+		} else if ((tag.charCodeAt(0) & 32) === 0) {
+			faults.push(`unknown critical chunk "${tag}"`)
 		}
-		if (chunk.tag === 'IDAT') {
-			return indexed && paletteEntries === 0
-				? ['palette image data before any PLTE entry']
-				: chunk.length > PNG_SAMPLE_LIMIT
-					? [`an IDAT chunk of ${chunk.length} bytes past ${PNG_SAMPLE_LIMIT}`]
-					: []
-		}
-		if (chunk.tag === 'IEND') {
-			return foundFirstData === -1 ? ['no IDAT chunk holding image data'] : []
-		}
-		if (strict && foundFirstIDAT !== -1 && index > foundFirstIDAT && index < foundLastIDAT) {
-			return [`non-consecutive IDAT chunks interrupted by "${chunk.tag}"`]
-		}
-		return (chunk.tag.charCodeAt(0) & 32) === 0 ? [`unknown critical chunk "${chunk.tag}"`] : []
-	})
+	}
 	if (faults.length > 0) {
 		throw new ImageError(`The PNG file chunks are refused: ${faults.join('; ')}.`, {
 			code: 'FORMAT',
 			context: { faults },
 		})
 	}
-	const palettes = ordered.filter((chunk) => chunk.tag === 'PLTE')
-	const palette = Uint8Array.from({ length: 768 }, (_, index) => {
-		const source = palettes.findLast((chunk) => chunk.length / 3 > Math.floor(index / 3))
-		return source === undefined ? 0 : (bytes[source.offset + index] ?? 0)
-	})
-	const parts = ordered.filter((chunk) => chunk.tag === 'IDAT')
-	const streamLength = parts.reduce((sum, chunk) => sum + chunk.length, 0)
+	const palette = new Uint8Array(768)
+	if (foundPaletteCount > 0) {
+		for (let index = 0; index < ordered.length; index += 1) {
+			const chunk = ordered[index]
+			if (chunk !== undefined && chunk.tag === 'PLTE' && chunk.length > 0) {
+				palette.set(bytes.subarray(chunk.offset, chunk.offset + chunk.length), 0)
+			}
+		}
+	}
 	if (limits?.bytes !== undefined && streamLength > limits.bytes) {
 		throw new ImageError(
 			`PNG IDAT stream (${streamLength} bytes) exceeds limits.bytes (${limits.bytes}).`,
 			{ code: 'LIMIT', context: { streamLength, limit: limits.bytes } },
 		)
 	}
+	const singlePart = idatCount === 1 && foundFirstIDAT !== -1 ? ordered[foundFirstIDAT] : undefined
+	if (singlePart !== undefined) {
+		return {
+			header,
+			palette,
+			stream: new Uint8Array(
+				bytes.subarray(singlePart.offset, singlePart.offset + singlePart.length),
+			),
+			wrapped: !hasCgBI,
+		}
+	}
 	const stream = new Uint8Array(streamLength)
 	let written = 0
-	for (let index = 0; index < parts.length; index += 1) {
-		const part = parts[index]
-		if (part !== undefined) {
+	for (let index = 0; index < ordered.length; index += 1) {
+		const part = ordered[index]
+		if (part !== undefined && part.tag === 'IDAT') {
 			stream.set(bytes.subarray(part.offset, part.offset + part.length), written)
 			written += part.length
 		}
@@ -1426,14 +1445,14 @@ export function readPNGPixels(
 		}
 		if (color === 6) {
 			for (let y = 0; y < height; y += 1) {
-				const srcRow = y * stride
-				const dstRow = y * rowBytes
+				let src = y * stride
+				let dst = y * rowBytes
 				for (let x = 0; x < columns; x += 1) {
-					const src = srcRow + x * 4
-					const dst = dstRow + x * 3
 					pixels[dst] = rows[src] ?? 0
 					pixels[dst + 1] = rows[src + 1] ?? 0
 					pixels[dst + 2] = rows[src + 2] ?? 0
+					src += 4
+					dst += 3
 				}
 			}
 			return pixels
@@ -1895,26 +1914,38 @@ export function computeBicubicWeights(input: number, output: number): ResampleKe
 	const size = Math.ceil(support) * 2 + 1
 	const bounds = new Int32Array(output * 2)
 	const weights = new Int32Array(output * size)
+	const raw = new Float64Array(size)
+	const invFilterscale = 1 / filterscale
+	const fixedScale = 2 ** RESAMPLE_PRECISION
 	for (let index = 0; index < output; index += 1) {
 		const center = (index + 0.5) * scale
 		const first = Math.max(0, Math.trunc(center - support + 0.5))
 		const count = Math.min(input, Math.trunc(center + support + 0.5)) - first
-		const raw = Array.from({ length: count }, (_, position) => {
-			const distance = Math.abs((position + first - center + 0.5) * (1 / filterscale))
-			return distance < 1
-				? (1.5 * distance - 2.5) * distance * distance + 1
-				: distance < 2
-					? (((distance - 5) * distance + 8) * distance - 4) * -0.5
-					: 0
-		})
-		const total = raw.reduce((sum, weight) => sum + weight, 0)
+		let total = 0
+		for (let position = 0; position < count; position += 1) {
+			const distance = Math.abs((position + first - center + 0.5) * invFilterscale)
+			const w =
+				distance < 1
+					? (1.5 * distance - 2.5) * distance * distance + 1
+					: distance < 2
+						? (((distance - 5) * distance + 8) * distance - 4) * -0.5
+						: 0
+			raw[position] = w
+			total += w
+		}
 		bounds[index * 2] = first
 		bounds[index * 2 + 1] = count
-		for (let position = 0; position < count; position += 1) {
-			const weight = total === 0 ? (raw[position] ?? 0) : (raw[position] ?? 0) / total
-			weights[index * size + position] = Math.trunc(
-				weight * 2 ** RESAMPLE_PRECISION + (weight < 0 ? -0.5 : 0.5),
-			)
+		const wBase = index * size
+		if (total === 0) {
+			for (let position = 0; position < count; position += 1) {
+				const weight = raw[position] ?? 0
+				weights[wBase + position] = Math.trunc(weight * fixedScale + (weight < 0 ? -0.5 : 0.5))
+			}
+		} else {
+			for (let position = 0; position < count; position += 1) {
+				const weight = (raw[position] ?? 0) / total
+				weights[wBase + position] = Math.trunc(weight * fixedScale + (weight < 0 ? -0.5 : 0.5))
+			}
 		}
 	}
 	return { size, bounds, weights }
@@ -2018,23 +2049,54 @@ export function resizeRasterBicubic(
 				const countX = xBounds[col * 2 + 1] ?? 0
 				const wBase = col * xSize
 				const srcBase = srcRowBase + firstX * 3
-				let sumR = half
-				let sumG = half
-				let sumB = half
-				for (let tap = 0; tap < countX; tap += 1) {
-					const weight = xWeights[wBase + tap] ?? 0
-					const s = srcBase + tap * 3
-					sumR += (srcSamples[s] ?? 0) * weight
-					sumG += (srcSamples[s + 1] ?? 0) * weight
-					sumB += (srcSamples[s + 2] ?? 0) * weight
-				}
 				const dst = dstRowBase + col * 3
-				const r = sumR >> prec
-				const g = sumG >> prec
-				const b = sumB >> prec
-				out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
-				out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
-				out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+				if (countX === 4) {
+					const w0 = xWeights[wBase] ?? 0
+					const w1 = xWeights[wBase + 1] ?? 0
+					const w2 = xWeights[wBase + 2] ?? 0
+					const w3 = xWeights[wBase + 3] ?? 0
+					const r =
+						(half +
+							(srcSamples[srcBase] ?? 0) * w0 +
+							(srcSamples[srcBase + 3] ?? 0) * w1 +
+							(srcSamples[srcBase + 6] ?? 0) * w2 +
+							(srcSamples[srcBase + 9] ?? 0) * w3) >>
+						prec
+					const g =
+						(half +
+							(srcSamples[srcBase + 1] ?? 0) * w0 +
+							(srcSamples[srcBase + 4] ?? 0) * w1 +
+							(srcSamples[srcBase + 7] ?? 0) * w2 +
+							(srcSamples[srcBase + 10] ?? 0) * w3) >>
+						prec
+					const b =
+						(half +
+							(srcSamples[srcBase + 2] ?? 0) * w0 +
+							(srcSamples[srcBase + 5] ?? 0) * w1 +
+							(srcSamples[srcBase + 8] ?? 0) * w2 +
+							(srcSamples[srcBase + 11] ?? 0) * w3) >>
+						prec
+					out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+					out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+					out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+				} else {
+					let sumR = half
+					let sumG = half
+					let sumB = half
+					for (let tap = 0; tap < countX; tap += 1) {
+						const weight = xWeights[wBase + tap] ?? 0
+						const s = srcBase + tap * 3
+						sumR += (srcSamples[s] ?? 0) * weight
+						sumG += (srcSamples[s + 1] ?? 0) * weight
+						sumB += (srcSamples[s + 2] ?? 0) * weight
+					}
+					const r = sumR >> prec
+					const g = sumG >> prec
+					const b = sumB >> prec
+					out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+					out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+					out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+				}
 			}
 		}
 		return { width, height, samples: out }
@@ -2050,25 +2112,64 @@ export function resizeRasterBicubic(
 			const countY = yBounds[row * 2 + 1] ?? 0
 			const wBase = row * ySize
 			const dstRowBase = row * dstStride
-			for (let col = 0; col < width; col += 1) {
-				const colOff = col * 3
-				let sumR = half
-				let sumG = half
-				let sumB = half
-				for (let tap = 0; tap < countY; tap += 1) {
-					const weight = yWeights[wBase + tap] ?? 0
-					const s = (firstY + tap) * srcStride + colOff
-					sumR += (srcSamples[s] ?? 0) * weight
-					sumG += (srcSamples[s + 1] ?? 0) * weight
-					sumB += (srcSamples[s + 2] ?? 0) * weight
+			if (countY === 4) {
+				const w0 = yWeights[wBase] ?? 0
+				const w1 = yWeights[wBase + 1] ?? 0
+				const w2 = yWeights[wBase + 2] ?? 0
+				const w3 = yWeights[wBase + 3] ?? 0
+				const r0 = firstY * srcStride
+				const r1 = r0 + srcStride
+				const r2 = r1 + srcStride
+				const r3 = r2 + srcStride
+				for (let col = 0; col < width; col += 1) {
+					const colOff = col * 3
+					const sumR =
+						half +
+						(srcSamples[r0 + colOff] ?? 0) * w0 +
+						(srcSamples[r1 + colOff] ?? 0) * w1 +
+						(srcSamples[r2 + colOff] ?? 0) * w2 +
+						(srcSamples[r3 + colOff] ?? 0) * w3
+					const sumG =
+						half +
+						(srcSamples[r0 + colOff + 1] ?? 0) * w0 +
+						(srcSamples[r1 + colOff + 1] ?? 0) * w1 +
+						(srcSamples[r2 + colOff + 1] ?? 0) * w2 +
+						(srcSamples[r3 + colOff + 1] ?? 0) * w3
+					const sumB =
+						half +
+						(srcSamples[r0 + colOff + 2] ?? 0) * w0 +
+						(srcSamples[r1 + colOff + 2] ?? 0) * w1 +
+						(srcSamples[r2 + colOff + 2] ?? 0) * w2 +
+						(srcSamples[r3 + colOff + 2] ?? 0) * w3
+					const dst = dstRowBase + colOff
+					const r = sumR >> prec
+					const g = sumG >> prec
+					const b = sumB >> prec
+					out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+					out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+					out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
 				}
-				const dst = dstRowBase + colOff
-				const r = sumR >> prec
-				const g = sumG >> prec
-				const b = sumB >> prec
-				out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
-				out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
-				out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+			} else {
+				for (let col = 0; col < width; col += 1) {
+					const colOff = col * 3
+					let sumR = half
+					let sumG = half
+					let sumB = half
+					for (let tap = 0; tap < countY; tap += 1) {
+						const weight = yWeights[wBase + tap] ?? 0
+						const s = (firstY + tap) * srcStride + colOff
+						sumR += (srcSamples[s] ?? 0) * weight
+						sumG += (srcSamples[s + 1] ?? 0) * weight
+						sumB += (srcSamples[s + 2] ?? 0) * weight
+					}
+					const dst = dstRowBase + colOff
+					const r = sumR >> prec
+					const g = sumG >> prec
+					const b = sumB >> prec
+					out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+					out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+					out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+				}
 			}
 		}
 		return { width, height, samples: out }
@@ -2104,46 +2205,120 @@ export function resizeRasterBicubic(
 					const countX = xBounds[col * 2 + 1] ?? 0
 					const wBaseX = col * xSize
 					const srcBase = srcRowBase + firstX * 3
-					let sumR = half
-					let sumG = half
-					let sumB = half
-					for (let xt = 0; xt < countX; xt += 1) {
-						const weight = xWeights[wBaseX + xt] ?? 0
-						const s = srcBase + xt * 3
-						sumR += (srcSamples[s] ?? 0) * weight
-						sumG += (srcSamples[s + 1] ?? 0) * weight
-						sumB += (srcSamples[s + 2] ?? 0) * weight
-					}
 					const dst = ringRowBase + col * 3
-					const r = sumR >> prec
-					const g = sumG >> prec
-					const b = sumB >> prec
-					ring[dst] = r < 0 ? 0 : r > 255 ? 255 : r
-					ring[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
-					ring[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+					if (countX === 4) {
+						const w0 = xWeights[wBaseX] ?? 0
+						const w1 = xWeights[wBaseX + 1] ?? 0
+						const w2 = xWeights[wBaseX + 2] ?? 0
+						const w3 = xWeights[wBaseX + 3] ?? 0
+						const r =
+							(half +
+								(srcSamples[srcBase] ?? 0) * w0 +
+								(srcSamples[srcBase + 3] ?? 0) * w1 +
+								(srcSamples[srcBase + 6] ?? 0) * w2 +
+								(srcSamples[srcBase + 9] ?? 0) * w3) >>
+							prec
+						const g =
+							(half +
+								(srcSamples[srcBase + 1] ?? 0) * w0 +
+								(srcSamples[srcBase + 4] ?? 0) * w1 +
+								(srcSamples[srcBase + 7] ?? 0) * w2 +
+								(srcSamples[srcBase + 10] ?? 0) * w3) >>
+							prec
+						const b =
+							(half +
+								(srcSamples[srcBase + 2] ?? 0) * w0 +
+								(srcSamples[srcBase + 5] ?? 0) * w1 +
+								(srcSamples[srcBase + 8] ?? 0) * w2 +
+								(srcSamples[srcBase + 11] ?? 0) * w3) >>
+							prec
+						ring[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+						ring[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+						ring[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+					} else {
+						let sumR = half
+						let sumG = half
+						let sumB = half
+						for (let xt = 0; xt < countX; xt += 1) {
+							const weight = xWeights[wBaseX + xt] ?? 0
+							const s = srcBase + xt * 3
+							sumR += (srcSamples[s] ?? 0) * weight
+							sumG += (srcSamples[s + 1] ?? 0) * weight
+							sumB += (srcSamples[s + 2] ?? 0) * weight
+						}
+						const r = sumR >> prec
+						const g = sumG >> prec
+						const b = sumB >> prec
+						ring[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+						ring[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+						ring[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+					}
 				}
 			}
 		}
 		const dstRowBase = row * dstStride
-		for (let col = 0; col < width; col += 1) {
-			const colOff = col * 3
-			let sumR = half
-			let sumG = half
-			let sumB = half
-			for (let tap = 0; tap < countY; tap += 1) {
-				const weight = yWeights[wBaseY + tap] ?? 0
-				const s = (tapOffsets[tap] ?? 0) + colOff
-				sumR += (ring[s] ?? 0) * weight
-				sumG += (ring[s + 1] ?? 0) * weight
-				sumB += (ring[s + 2] ?? 0) * weight
+		if (countY === 4) {
+			const t0 = tapOffsets[0] ?? 0
+			const t1 = tapOffsets[1] ?? 0
+			const t2 = tapOffsets[2] ?? 0
+			const t3 = tapOffsets[3] ?? 0
+			const w0 = yWeights[wBaseY] ?? 0
+			const w1 = yWeights[wBaseY + 1] ?? 0
+			const w2 = yWeights[wBaseY + 2] ?? 0
+			const w3 = yWeights[wBaseY + 3] ?? 0
+			for (let col = 0; col < width; col += 1) {
+				const colOff = col * 3
+				const s0 = t0 + colOff
+				const s1 = t1 + colOff
+				const s2 = t2 + colOff
+				const s3 = t3 + colOff
+				const r =
+					(half +
+						(ring[s0] ?? 0) * w0 +
+						(ring[s1] ?? 0) * w1 +
+						(ring[s2] ?? 0) * w2 +
+						(ring[s3] ?? 0) * w3) >>
+					prec
+				const g =
+					(half +
+						(ring[s0 + 1] ?? 0) * w0 +
+						(ring[s1 + 1] ?? 0) * w1 +
+						(ring[s2 + 1] ?? 0) * w2 +
+						(ring[s3 + 1] ?? 0) * w3) >>
+					prec
+				const b =
+					(half +
+						(ring[s0 + 2] ?? 0) * w0 +
+						(ring[s1 + 2] ?? 0) * w1 +
+						(ring[s2 + 2] ?? 0) * w2 +
+						(ring[s3 + 2] ?? 0) * w3) >>
+					prec
+				const dst = dstRowBase + colOff
+				out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+				out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+				out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
 			}
-			const dst = dstRowBase + colOff
-			const r = sumR >> prec
-			const g = sumG >> prec
-			const b = sumB >> prec
-			out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
-			out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
-			out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+		} else {
+			for (let col = 0; col < width; col += 1) {
+				const colOff = col * 3
+				let sumR = half
+				let sumG = half
+				let sumB = half
+				for (let tap = 0; tap < countY; tap += 1) {
+					const weight = yWeights[wBaseY + tap] ?? 0
+					const s = (tapOffsets[tap] ?? 0) + colOff
+					sumR += (ring[s] ?? 0) * weight
+					sumG += (ring[s + 1] ?? 0) * weight
+					sumB += (ring[s + 2] ?? 0) * weight
+				}
+				const dst = dstRowBase + colOff
+				const r = sumR >> prec
+				const g = sumG >> prec
+				const b = sumB >> prec
+				out[dst] = r < 0 ? 0 : r > 255 ? 255 : r
+				out[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g
+				out[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b
+			}
 		}
 	}
 	return { width, height, samples: out }

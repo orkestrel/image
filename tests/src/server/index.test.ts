@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { closeSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { decodeBase64 } from '@orkestrel/codec'
@@ -9,6 +10,7 @@ import {
 	isImageError,
 	PNGDecoder,
 	PNGEncoder,
+	readPNGFile,
 } from '@src/core'
 import {
 	buildNativePNGChunk,
@@ -95,6 +97,24 @@ describe('src server image surface', () => {
 			Reflect.apply(computeNativeCRC32, undefined, ['not bytes']),
 		)
 		expect(isImageError(badCRCArg) && badCRCArg.code === 'ARGUMENT').toBe(true)
+
+		for (const [width, height] of [
+			[4, 3],
+			[64, 170],
+		] as const) {
+			const payload = buildImageFixtureRaster(width, height).samples
+			const zOut = deflateNative(payload, { level: 6 })
+			const rOut = deflateNativeRaw(payload, { level: 6 })
+			const zInf = inflateNative(zOut)
+			const rInf = inflateNativeRaw(rOut)
+			for (const view of [zOut, rOut, zInf, rInf]) {
+				expect(view.buffer).toBeInstanceOf(ArrayBuffer)
+				expect(view.byteOffset).toBe(0)
+				expect(view.byteLength).toBe(view.buffer.byteLength)
+			}
+			expect(zInf).toStrictEqual(payload)
+			expect(rInf).toStrictEqual(payload)
+		}
 	})
 
 	it('encodes and decodes PNGs and multi-format rasters natively on Node', () => {
@@ -103,6 +123,28 @@ describe('src server image surface', () => {
 		const filterZero = new NativePNGEncoder(raster, { filter: 0, level: 1 }).encode()
 		const stored = new NativePNGEncoder(raster).stored()
 		const corePNG = new PNGEncoder(raster).encode()
+		const slowBuf = Buffer.allocUnsafeSlow(corePNG.length)
+		slowBuf.set(corePNG)
+		for (const pngBuf of [Buffer.from(corePNG), slowBuf]) {
+			const parsed = readPNGFile(pngBuf)
+			expect(Buffer.isBuffer(parsed.stream)).toBe(false)
+			expect(parsed.stream.buffer).not.toBe(pngBuf.buffer)
+			expect(parsed.stream.byteOffset).toBe(0)
+			expect(parsed.stream.byteLength).toBe(parsed.stream.buffer.byteLength)
+			parsed.stream.fill(0)
+			expect(new NativePNGDecoder(pngBuf).decode()).toStrictEqual(raster)
+		}
+		for (const [width, height, expectedHex] of [
+			[1, 1, '6a4d241f2ba54dafc619c64dc8de7035dedb310ad472be6d921e5044d0b3a6d5'],
+			[1, 7, '4d5ea8ee73f72db42064c239e752219b07d45764aa24f9595eda4ee72078e9bd'],
+			[7, 1, 'c900c9be8a41d556b7e9885680c9649d45cc1463bb404f28603e26f9b08b9698'],
+			[10, 7, 'd91bee12da37e88dd7f22a89d558d639174a6c0ce37229c96dbed09249bd3531'],
+		] as const) {
+			const edgeRaster = buildImageFixtureRaster(width, height)
+			const encoded = new NativePNGEncoder(edgeRaster).encode()
+			expect(createHash('sha256').update(encoded).digest('hex')).toBe(expectedHex)
+			expect(new NativePNGDecoder(encoded).decode()).toStrictEqual(edgeRaster)
+		}
 
 		expect(buildNativePNGChunk('IEND', new Uint8Array(0)).length).toBe(12)
 		expect(scanNativePNGChunks(adaptive).map((chunk) => chunk.tag)).toStrictEqual([
