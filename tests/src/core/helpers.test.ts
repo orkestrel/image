@@ -379,4 +379,72 @@ describe('core image helpers', () => {
 			Uint8Array.of(255, 0, 0, 10, 20, 30, 0, 0, 255),
 		)
 	})
+
+	it('walks WebP RIFF subchunks past preceding padded chunks before VP8, VP8L, or VP8X', () => {
+		const vp8l = buildImageFixtureWebP('vp8l', 41, 29)
+		const junkBody = Uint8Array.of(1, 2, 3, 4, 5)
+		const junkHeader = new Uint8Array(8 + junkBody.length + 1)
+		junkHeader.set([0x4a, 0x55, 0x4e, 0x4b], 0)
+		new DataView(junkHeader.buffer).setUint32(4, junkBody.length, true)
+		junkHeader.set(junkBody, 8)
+		const paddedWebP = joinImageFixtureBytes([vp8l.subarray(0, 12), junkHeader, vp8l.subarray(12)])
+		expect(readWebPHeader(paddedWebP)).toStrictEqual({ width: 41, height: 29, format: 'webp' })
+
+		const missingChunk = Uint8Array.from([
+			0x52, 0x49, 0x46, 0x46, 12, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x4a, 0x55, 0x4e, 0x4b, 0, 0, 0,
+			0,
+		])
+		const missingError = captureImageFixtureError(() => readWebPHeader(missingChunk))
+		expect(isImageError(missingError) && missingError.code === 'FORMAT').toBe(true)
+	})
+
+	it('shrinks multi-row partial-edge rasters identically across all channels', () => {
+		const src = buildImageFixtureRaster(7, 5)
+		const shrunk = shrinkRaster(src, 3)
+		expect(shrunk.width).toBe(3)
+		expect(shrunk.height).toBe(2)
+		const expected = new Uint8Array(3 * 2 * 3)
+		for (let dstY = 0; dstY < 2; dstY += 1) {
+			for (let dstX = 0; dstX < 3; dstX += 1) {
+				const startX = dstX * 3
+				const startY = dstY * 3
+				const cols = Math.min(3, 7 - startX)
+				const rows = Math.min(3, 5 - startY)
+				for (let c = 0; c < 3; c += 1) {
+					let sum = 0
+					for (let dy = 0; dy < rows; dy += 1) {
+						for (let dx = 0; dx < cols; dx += 1) {
+							sum += src.samples[((startY + dy) * 7 + (startX + dx)) * 3 + c] ?? 0
+						}
+					}
+					expected[(dstY * 3 + dstX) * 3 + c] = Math.round(sum / (rows * cols))
+				}
+			}
+		}
+		expect(shrunk.samples).toStrictEqual(expected)
+	})
+
+	it('falls back to pure-TS DeflateEncoder in encodePNGStream when CompressionStream is absent', async () => {
+		const raster = buildImageFixtureRaster(6, 5)
+		const top = cropRaster(raster, { x: 0, y: 0, width: 6, height: 2 })
+		const bottom = cropRaster(raster, { x: 0, y: 2, width: 6, height: 3 })
+		const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'CompressionStream')
+		Object.defineProperty(globalThis, 'CompressionStream', {
+			value: undefined,
+			configurable: true,
+			writable: true,
+		})
+		try {
+			const syncPNG = await encodePNGStream(6, 5, [top, bottom])
+			expect(new PNGDecoder(syncPNG).decode().samples).toStrictEqual(raster.samples)
+			const asyncPNG = await encodePNGStream(6, 5, yieldImageFixtureStrips([top, bottom]))
+			expect(new PNGDecoder(asyncPNG).decode().samples).toStrictEqual(raster.samples)
+		} finally {
+			Object.defineProperty(
+				globalThis,
+				'CompressionStream',
+				descriptor ?? { value: undefined, configurable: true, writable: true },
+			)
+		}
+	})
 })

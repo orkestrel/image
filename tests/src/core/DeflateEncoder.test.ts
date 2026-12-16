@@ -75,4 +75,13 @@ describe('DeflateEncoder', () => {
 		expect(new Uint8Array(inflateSync(skewedCompressed))).toStrictEqual(skewed)
 		expect(new InflateDecoder(skewedCompressed).decompress()).toStrictEqual(skewed)
 	})
+
+	it('compresses tiny payloads cleanly with payload-sized hash and token buffers', () => {
+		for (const length of [0, 1, 2, 3, 4, 15, 63, 255]) {
+			const payload = Uint8Array.from({ length }, (_, index) => (index * 37 + 11) & 255)
+			const compressed = new DeflateEncoder(payload).compress()
+			expect(new InflateDecoder(compressed).decompress()).toStrictEqual(payload)
+			expect(new Uint8Array(inflateSync(compressed))).toStrictEqual(payload)
+		}
+	})
 })

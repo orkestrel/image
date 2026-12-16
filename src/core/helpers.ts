@@ -39,6 +39,7 @@ import {
 	WEBP_RIFF_SIGNATURE,
 	ZLIB_ADLER_BASE,
 } from './constants.js'
+import { DeflateEncoder } from './DeflateEncoder.js'
 import { ImageError } from './errors.js'
 import {
 	isImageLimits,
@@ -348,37 +349,66 @@ export function readWebPHeader(bytes: Uint8Array, limits?: ImageLimits): ImageDi
 		})
 	}
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-	const chunkTag = String.fromCharCode(
-		bytes[12] ?? 0,
-		bytes[13] ?? 0,
-		bytes[14] ?? 0,
-		bytes[15] ?? 0,
-	)
-	const pair: readonly [width: number, height: number] =
-		chunkTag === 'VP8 '
-			? bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a
-				? [view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff]
-				: [0, 0]
-			: chunkTag === 'VP8L'
-				? bytes.length >= 25 && bytes[20] === 0x2f
-					? [
-							(view.getUint32(21, true) & 0x3fff) + 1,
-							((view.getUint32(21, true) >>> 14) & 0x3fff) + 1,
-						]
-					: [0, 0]
-				: chunkTag === 'VP8X'
-					? bytes.length >= 30
-						? [
-								((bytes[24] ?? 0) | ((bytes[25] ?? 0) << 8) | ((bytes[26] ?? 0) << 16)) + 1,
-								((bytes[27] ?? 0) | ((bytes[28] ?? 0) << 8) | ((bytes[29] ?? 0) << 16)) + 1,
-							]
-						: [0, 0]
-					: [0, 0]
-	const [width, height] = pair
+	let offset = 12
+	let foundTag = ''
+	let width = 0
+	let height = 0
+	for (let step = 0; step <= bytes.length; step += 1) {
+		if (offset + 8 > bytes.length) break
+		const chunkTag = String.fromCharCode(
+			bytes[offset] ?? 0,
+			bytes[offset + 1] ?? 0,
+			bytes[offset + 2] ?? 0,
+			bytes[offset + 3] ?? 0,
+		)
+		const chunkSize = view.getUint32(offset + 4, true)
+		const body = offset + 8
+		if (chunkTag === 'VP8 ') {
+			foundTag = chunkTag
+			if (
+				body + 10 <= bytes.length &&
+				bytes[body + 3] === 0x9d &&
+				bytes[body + 4] === 0x01 &&
+				bytes[body + 5] === 0x2a
+			) {
+				width = view.getUint16(body + 6, true) & 0x3fff
+				height = view.getUint16(body + 8, true) & 0x3fff
+			}
+			break
+		}
+		if (chunkTag === 'VP8L') {
+			foundTag = chunkTag
+			if (body + 5 <= bytes.length && bytes[body] === 0x2f) {
+				const packed = view.getUint32(body + 1, true)
+				width = (packed & 0x3fff) + 1
+				height = ((packed >>> 14) & 0x3fff) + 1
+			}
+			break
+		}
+		if (chunkTag === 'VP8X') {
+			foundTag = chunkTag
+			if (body + 10 <= bytes.length) {
+				width =
+					((bytes[body + 4] ?? 0) |
+						((bytes[body + 5] ?? 0) << 8) |
+						((bytes[body + 6] ?? 0) << 16)) +
+					1
+				height =
+					((bytes[body + 7] ?? 0) |
+						((bytes[body + 8] ?? 0) << 8) |
+						((bytes[body + 9] ?? 0) << 16)) +
+					1
+			}
+			break
+		}
+		const nextOffset = body + chunkSize + (chunkSize & 1)
+		if (nextOffset <= offset) break
+		offset = nextOffset
+	}
 	if (width <= 0 || height <= 0) {
 		throw new ImageError(
-			`The WebP ${chunkTag} header is malformed or truncated (${bytes.length} bytes).`,
-			{ code: 'FORMAT', context: { chunkTag, length: bytes.length } },
+			`The WebP ${foundTag || 'RIFF'} header is malformed or truncated (${bytes.length} bytes).`,
+			{ code: 'FORMAT', context: { chunkTag: foundTag || 'RIFF', length: bytes.length } },
 		)
 	}
 	if (limits !== undefined) {
@@ -1575,17 +1605,14 @@ export async function encodePNGStream(
 			context: { width, height },
 		})
 	}
-	if (typeof CompressionStream !== 'function') {
-		throw new ImageError(
-			'CompressionStream is unavailable in this runtime for streaming PNG encoding.',
-			{ code: 'UNSUPPORTED' },
-		)
-	}
 	const stride = width * 3
 	const rowSpan = 1 + stride
-	const compressed = new CompressionStream('deflate')
-	const writer = compressed.writable.getWriter()
-	const readTask = new Response(compressed.readable).arrayBuffer()
+	const useStream = typeof CompressionStream === 'function'
+	const compressed = useStream ? new CompressionStream('deflate') : undefined
+	const writer = compressed?.writable.getWriter()
+	const readTask =
+		compressed !== undefined ? new Response(compressed.readable).arrayBuffer() : undefined
+	const scanlines = useStream ? undefined : new Uint8Array(height * rowSpan)
 	const stripLog: Array<{
 		readonly rows: number
 		readonly total: number
@@ -1618,10 +1645,11 @@ export async function encodePNGStream(
 				)
 			}
 			const samples = strip.samples
-			const raw = new Uint8Array(strip.height * rowSpan)
+			const raw = scanlines ?? new Uint8Array(strip.height * rowSpan)
+			const baseOffset = scanlines !== undefined ? priorRows * rowSpan : 0
 			for (let row = 0; row < strip.height; row += 1) {
 				const src = row * stride
-				const dst = row * rowSpan
+				const dst = baseOffset + row * rowSpan
 				if (priorRows === 0 && row === 0) {
 					// First row of the image uses Sub filter (1).
 					raw[dst] = 1
@@ -1652,9 +1680,9 @@ export async function encodePNGStream(
 			stripLog.push({
 				rows: strip.height,
 				total: nextRows,
-				lastRow: samples.slice((strip.height - 1) * stride, strip.height * stride),
+				lastRow: samples.subarray((strip.height - 1) * stride, strip.height * stride),
 			})
-			await writer.write(raw)
+			if (writer !== undefined) await writer.write(raw)
 		}
 		const writtenRows = stripLog.reduce((sum, entry) => sum + entry.rows, 0)
 		if (writtenRows !== height) {
@@ -1663,13 +1691,16 @@ export async function encodePNGStream(
 				{ code: 'ARGUMENT', context: { writtenRows, height } },
 			)
 		}
-		await writer.close()
+		if (writer !== undefined) await writer.close()
 	} catch (error) {
-		await writer.abort(error).catch(() => undefined)
-		await readTask.catch(() => undefined)
+		if (writer !== undefined) await writer.abort(error).catch(() => undefined)
+		if (readTask !== undefined) await readTask.catch(() => undefined)
 		throw error
 	}
-	const idatBody = new Uint8Array(await readTask)
+	const idatBody =
+		readTask !== undefined
+			? new Uint8Array(await readTask)
+			: new DeflateEncoder(scanlines ?? new Uint8Array(0)).compress()
 	if (signal?.aborted) {
 		throw new ImageError('PNG stream encoding was aborted.', {
 			code: 'ABORT',
@@ -2506,24 +2537,38 @@ export function shrinkRaster(raster: Raster, factor: number): Raster<ArrayBuffer
 	}
 	const width = Math.max(1, Math.ceil(raster.width / factor))
 	const height = Math.max(1, Math.ceil(raster.height / factor))
-	const samples = new Uint8Array(width * height * 3)
-	for (let index = 0; index < samples.length; index += 1) {
-		const channel = index % 3
-		const pixel = (index - channel) / 3
-		const dstX = pixel % width
-		const dstY = (pixel - dstX) / width
-		const startX = dstX * factor
+	const srcWidth = raster.width
+	const srcHeight = raster.height
+	const srcSamples = raster.samples
+	const srcStride = srcWidth * 3
+	const dstStride = width * 3
+	const samples = new Uint8Array(height * dstStride)
+	for (let dstY = 0; dstY < height; dstY += 1) {
 		const startY = dstY * factor
-		const cols = Math.min(factor, raster.width - startX)
-		const rows = Math.min(factor, raster.height - startY)
-		let sum = 0
-		for (let dy = 0; dy < rows; dy += 1) {
-			const rowOffset = (startY + dy) * raster.width * 3 + channel
-			for (let dx = 0; dx < cols; dx += 1) {
-				sum += raster.samples[rowOffset + (startX + dx) * 3] ?? 0
+		const rows = Math.min(factor, srcHeight - startY)
+		const dstRowBase = dstY * dstStride
+		for (let dstX = 0; dstX < width; dstX += 1) {
+			const startX = dstX * factor
+			const cols = Math.min(factor, srcWidth - startX)
+			const area = rows * cols
+			const srcColBase = startX * 3
+			let sumR = 0
+			let sumG = 0
+			let sumB = 0
+			for (let dy = 0; dy < rows; dy += 1) {
+				const rowOffset = (startY + dy) * srcStride + srcColBase
+				for (let dx = 0; dx < cols; dx += 1) {
+					const src = rowOffset + dx * 3
+					sumR += srcSamples[src] ?? 0
+					sumG += srcSamples[src + 1] ?? 0
+					sumB += srcSamples[src + 2] ?? 0
+				}
 			}
+			const dst = dstRowBase + dstX * 3
+			samples[dst] = Math.round(sumR / area)
+			samples[dst + 1] = Math.round(sumG / area)
+			samples[dst + 2] = Math.round(sumB / area)
 		}
-		samples[index] = Math.round(sum / (rows * cols))
 	}
 	return { width, height, samples }
 }

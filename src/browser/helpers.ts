@@ -205,6 +205,20 @@ export function readCanvasRaster(
 			{ code: 'ARGUMENT', context: { x, y, width, height } },
 		)
 	}
+	const pixels = width * height
+	const rgbBytes = pixels * 3
+	if (
+		width > 16_384 ||
+		height > 16_384 ||
+		pixels > 67_108_864 ||
+		!Number.isSafeInteger(rgbBytes) ||
+		rgbBytes > 268_435_456
+	) {
+		throw new ImageError(
+			`Canvas read dimensions ${width}x${height} exceed default safety limits.`,
+			{ code: 'LIMIT', context: { width, height } },
+		)
+	}
 	const context = source.getContext('2d', { willReadFrequently: true })
 	if (context === null) {
 		throw new ImageError('Failed to acquire a 2D rendering context for canvas readback.', {
@@ -351,30 +365,33 @@ export async function decodeBrowserBitmap(
 		})
 	}
 	const limits = options?.limits
+	const effectiveLimits = {
+		side: limits?.side ?? 16_384,
+		pixels: limits?.pixels ?? 67_108_864,
+		bytes: limits?.bytes ?? 268_435_456,
+	}
 	const sourceSize = source instanceof Blob ? source.size : source.length
-	if (limits?.bytes !== undefined && sourceSize > limits.bytes) {
+	if (sourceSize > effectiveLimits.bytes) {
 		throw new ImageError(
-			`Encoded image size (${sourceSize} bytes) exceeds limits.bytes (${limits.bytes}).`,
-			{ code: 'LIMIT', context: { bytes: sourceSize, limit: limits.bytes } },
+			`Encoded image size (${sourceSize} bytes) exceeds limits.bytes (${effectiveLimits.bytes}).`,
+			{ code: 'LIMIT', context: { bytes: sourceSize, limit: effectiveLimits.bytes } },
 		)
 	}
-	if (limits !== undefined) {
-		const headerBytes =
-			source instanceof Blob
-				? new Uint8Array(await source.slice(0, Math.min(source.size, 65_536)).arrayBuffer())
-				: source
-		if (signal?.aborted) {
-			throw new ImageError('Browser bitmap decoding was aborted.', {
-				code: 'ABORT',
-				cause: signal.reason,
-			})
-		}
-		if (detectImageFormat(headerBytes) !== undefined) {
-			try {
-				readImageDimensions(headerBytes, limits)
-			} catch (cause) {
-				if (isImageError(cause) && cause.code === 'LIMIT') throw cause
-			}
+	const headerBytes =
+		source instanceof Blob
+			? new Uint8Array(await source.slice(0, Math.min(source.size, 65_536)).arrayBuffer())
+			: source
+	if (signal?.aborted) {
+		throw new ImageError('Browser bitmap decoding was aborted.', {
+			code: 'ABORT',
+			cause: signal.reason,
+		})
+	}
+	if (detectImageFormat(headerBytes) !== undefined) {
+		try {
+			readImageDimensions(headerBytes, effectiveLimits)
+		} catch (cause) {
+			if (isImageError(cause) && cause.code === 'LIMIT') throw cause
 		}
 	}
 	const blob =
@@ -401,22 +418,22 @@ export async function decodeBrowserBitmap(
 			cause: signal.reason,
 		})
 	}
-	if (limits !== undefined) {
-		const pixels = bitmap.width * bitmap.height
-		const rgbBytes = pixels * 3
-		if (
-			(limits.side !== undefined && (bitmap.width > limits.side || bitmap.height > limits.side)) ||
-			(limits.pixels !== undefined && pixels > limits.pixels) ||
-			(limits.bytes !== undefined && (!Number.isSafeInteger(rgbBytes) || rgbBytes > limits.bytes))
-		) {
-			const width = bitmap.width
-			const height = bitmap.height
-			bitmap.close()
-			throw new ImageError(
-				`Decoded bitmap dimensions ${width}x${height} exceed the configured ImageLimits budget.`,
-				{ code: 'LIMIT', context: { width, height, limits } },
-			)
-		}
+	const pixels = bitmap.width * bitmap.height
+	const rgbBytes = pixels * 3
+	if (
+		bitmap.width > effectiveLimits.side ||
+		bitmap.height > effectiveLimits.side ||
+		pixels > effectiveLimits.pixels ||
+		!Number.isSafeInteger(rgbBytes) ||
+		rgbBytes > effectiveLimits.bytes
+	) {
+		const width = bitmap.width
+		const height = bitmap.height
+		bitmap.close()
+		throw new ImageError(
+			`Decoded bitmap dimensions ${width}x${height} exceed the configured ImageLimits budget.`,
+			{ code: 'LIMIT', context: { width, height, limits: effectiveLimits } },
+		)
 	}
 	return bitmap
 }

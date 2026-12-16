@@ -127,7 +127,8 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		const blockSize = DEFLATE_BLOCK
 		const windowSize = DEFLATE_WINDOW
 		const winMask = windowSize - 1
-		const hashBits = 15
+		const hashBits =
+			totalLen < 4 ? 0 : totalLen <= 128 ? 8 : totalLen <= 512 ? 10 : totalLen <= 2048 ? 12 : 15
 		const hashShift = 32 - hashBits
 		const hashMult = DEFLATE_HASH_MULTIPLIER
 		const chainLimit = DEFLATE_CHAIN_LIMIT * 2
@@ -148,9 +149,10 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 		const fixedDistLengths = DeflateEncoder.#fixedDistLengths
 		const codeOrder = DeflateEncoder.#codeOrder
 
-		const head = new Int32Array(1 << hashBits).fill(-1)
-		const prev = new Int32Array(windowSize).fill(-1)
-		const tokens = new Uint32Array(blockSize)
+		const head = hashBits === 0 ? new Int32Array(0) : new Int32Array(1 << hashBits).fill(-1)
+		const prev =
+			hashBits === 0 ? new Int32Array(0) : new Int32Array(Math.min(windowSize, totalLen)).fill(-1)
+		const tokens = new Uint32Array(Math.min(blockSize, totalLen))
 		const litCounts = new Uint32Array(286)
 		const distCounts = new Uint32Array(30)
 		const clCounts = new Uint32Array(19)
@@ -185,7 +187,7 @@ export class DeflateEncoder implements DeflateEncoderInterface {
 
 			for (let pos = chunkStart; pos < chunkEnd; pos += 1) {
 				if (pos < nextPos) continue
-				if (pos + 2 < chunkEnd) {
+				if (hashBits > 0 && pos + 2 < chunkEnd) {
 					const b0 = bytes[pos] ?? 0
 					const b1 = bytes[pos + 1] ?? 0
 					const b2 = bytes[pos + 2] ?? 0

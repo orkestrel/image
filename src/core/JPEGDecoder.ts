@@ -113,19 +113,7 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 	decode(): Raster<ArrayBuffer> {
 		const bytes = this.#bytes
 		const [frame, tables, offset] = this.#parseHeader(bytes)
-		const [coefficients, finalTables] = this.#decodeScans(bytes, frame, tables, offset)
-		const idctWork = new Float64Array(64)
-		const planes = frame.components.map((component, index) => {
-			const stored = coefficients[index] ?? new Int16Array(0)
-			const quantizer = finalTables.quantizers[component.quantizer]
-			if (quantizer === undefined) {
-				throw new ImageError(
-					`JPEG component ${component.id} references missing quantization table ${component.quantizer}.`,
-					{ code: 'FORMAT', context: { component: component.id, quantizer: component.quantizer } },
-				)
-			}
-			return this.#computePlane(component, stored, quantizer, idctWork)
-		})
+		const [planes, finalTables] = this.#decodePlanes(bytes, frame, tables, offset)
 		const width = frame.width
 		const height = frame.height
 		const compCount = frame.components.length
@@ -1462,11 +1450,33 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		return [coefficients, current]
 	}
 
+	#decodePlanes(
+		bytes: Uint8Array,
+		frame: JPEGFrame,
+		tables: JPEGTables,
+		offset: number,
+	): readonly [readonly Uint8Array[], JPEGTables] {
+		const [coefficients, finalTables] = this.#decodeScans(bytes, frame, tables, offset)
+		const idctWork = new Int32Array(64)
+		const planes = frame.components.map((component, index) => {
+			const stored = coefficients[index] ?? new Int16Array(0)
+			const quantizer = finalTables.quantizers[component.quantizer]
+			if (quantizer === undefined) {
+				throw new ImageError(
+					`JPEG component ${component.id} references missing quantization table ${component.quantizer}.`,
+					{ code: 'FORMAT', context: { component: component.id, quantizer: component.quantizer } },
+				)
+			}
+			return this.#computePlane(component, stored, quantizer, idctWork)
+		})
+		return [planes, finalTables]
+	}
+
 	#computePlane(
 		component: JPEGComponent,
 		coefficients: Int16Array,
 		quantizer: Uint16Array,
-		work: Float64Array,
+		work: Int32Array,
 	): Uint8Array {
 		const [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = JPEG_IDCT
 		const stride = component.stride
@@ -1474,7 +1484,8 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		const across = (component.width + 7) >> 3
 		const down = (component.height + 7) >> 3
 		const grid = stride >> 3
-		const bias = 65_536 + 128 * 131_072
+		const pass1Bias = 1 << 9
+		const bias = (1 << 16) + 128 * (1 << 17)
 		for (let blockRow = 0; blockRow < down; blockRow += 1) {
 			const rowBlockBase = blockRow * grid
 			const pixelRowBase = blockRow * 8 * stride
@@ -1510,22 +1521,22 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 						const p2 = shared + (s5 + s3) * c9
 						const p3 = (s7 + s3) * c10
 						const p4 = (s5 + s1) * c11
-						const x0 = even0 + even3 + 512
-						const x1 = even1 + even2 + 512
-						const x2 = even1 - even2 + 512
-						const x3 = even0 - even3 + 512
+						const x0 = even0 + even3 + pass1Bias
+						const x1 = even1 + even2 + pass1Bias
+						const x2 = even1 - even2 + pass1Bias
+						const x3 = even0 - even3 + pass1Bias
 						const t0 = s7 * c4 + p1 + p3
 						const t1 = s5 * c5 + p2 + p4
 						const t2 = s3 * c6 + p2 + p3
 						const t3 = s1 * c7 + p1 + p4
-						work[column] = Math.floor((x0 + t3) / 1024)
-						work[column + 8] = Math.floor((x1 + t2) / 1024)
-						work[column + 16] = Math.floor((x2 + t1) / 1024)
-						work[column + 24] = Math.floor((x3 + t0) / 1024)
-						work[column + 32] = Math.floor((x3 - t0) / 1024)
-						work[column + 40] = Math.floor((x2 - t1) / 1024)
-						work[column + 48] = Math.floor((x1 - t2) / 1024)
-						work[column + 56] = Math.floor((x0 - t3) / 1024)
+						work[column] = (x0 + t3) >> 10
+						work[column + 8] = (x1 + t2) >> 10
+						work[column + 16] = (x2 + t1) >> 10
+						work[column + 24] = (x3 + t0) >> 10
+						work[column + 32] = (x3 - t0) >> 10
+						work[column + 40] = (x2 - t1) >> 10
+						work[column + 48] = (x1 - t2) >> 10
+						work[column + 56] = (x0 - t3) >> 10
 					}
 				}
 				const colOffset = pixelRowBase + blockCol * 8
@@ -1541,7 +1552,7 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 					const s7 = work[base + 7] ?? 0
 					const dst = colOffset + line * stride
 					if (s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
-						const v = Math.floor((s0 * 4096 + bias) / 131_072)
+						const v = (s0 * 4096 + bias) >> 17
 						const clamped = v < 0 ? 0 : v > 255 ? 255 : v
 						plane[dst] = clamped
 						plane[dst + 1] = clamped
@@ -1570,14 +1581,14 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 						const t1 = s5 * c5 + p2 + p4
 						const t2 = s3 * c6 + p2 + p3
 						const t3 = s1 * c7 + p1 + p4
-						const v0 = Math.floor((x0 + t3) / 131_072)
-						const v1 = Math.floor((x1 + t2) / 131_072)
-						const v2 = Math.floor((x2 + t1) / 131_072)
-						const v3 = Math.floor((x3 + t0) / 131_072)
-						const v4 = Math.floor((x3 - t0) / 131_072)
-						const v5 = Math.floor((x2 - t1) / 131_072)
-						const v6 = Math.floor((x1 - t2) / 131_072)
-						const v7 = Math.floor((x0 - t3) / 131_072)
+						const v0 = (x0 + t3) >> 17
+						const v1 = (x1 + t2) >> 17
+						const v2 = (x2 + t1) >> 17
+						const v3 = (x3 + t0) >> 17
+						const v4 = (x3 - t0) >> 17
+						const v5 = (x2 - t1) >> 17
+						const v6 = (x1 - t2) >> 17
+						const v7 = (x0 - t3) >> 17
 						plane[dst] = v0 < 0 ? 0 : v0 > 255 ? 255 : v0
 						plane[dst + 1] = v1 < 0 ? 0 : v1 > 255 ? 255 : v1
 						plane[dst + 2] = v2 < 0 ? 0 : v2 > 255 ? 255 : v2
