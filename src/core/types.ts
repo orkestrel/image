@@ -263,12 +263,13 @@ export interface PNGChunk {
 }
 
 /**
- * Carries the parsed header, RGB palette table, and joined `IDAT` compressed byte stream of a PNG file.
+ * Carries the parsed header, RGB palette table, optional `tRNS` transparency bytes, and joined `IDAT` compressed byte stream of a PNG file.
  *
  * @remarks
  * `palette` holds 256 RGB triples (`768` bytes). `stream` concatenates all `IDAT` chunk payloads in
  * file order. `wrapped` is `true` when `stream` is an RFC 1950 zlib stream and `false` for Apple's
- * `CgBI` raw-deflate variant.
+ * `CgBI` raw-deflate variant. `transparency` holds an owned copy of the `tRNS` chunk payload when
+ * present and is omitted otherwise.
  *
  * @example
  * ```ts
@@ -289,6 +290,74 @@ export interface PNGFile {
 	readonly stream: Uint8Array
 	/** Holds whether `stream` is zlib-wrapped rather than raw deflate. */
 	readonly wrapped: boolean
+	/** Holds optional `tRNS` transparency payload bytes when present in the PNG stream. */
+	readonly transparency?: Uint8Array
+}
+
+/**
+ * Computes an unsigned 32-bit IEEE 802.3 CRC-32 checksum over a byte sequence.
+ *
+ * @example
+ * ```ts
+ * const crc: CRC32Handler = (bytes) => bytes.length
+ * ```
+ */
+export type CRC32Handler = (bytes: Uint8Array) => number
+
+/**
+ * Configures {@link readPNGRaster} with strict scanline-length checking and optional background compositing.
+ *
+ * @remarks
+ * `strict` defaults to `true` and requires inflated scanlines to match the exact expected byte length.
+ * `background` composites alpha and `tRNS` transparency over an RGB triple using straight-alpha
+ * blending; Apple `CgBI` streams typically store premultiplied alpha, so `background` on `CgBI`
+ * streams blends raw channel values without unpremultiplying or swapping BGR channels.
+ *
+ * @example
+ * ```ts
+ * const options: PNGRasterOptions = { strict: true, background: [255, 255, 255] }
+ * ```
+ */
+export interface PNGRasterOptions {
+	/** Enforces exact inflated scanline byte length when `true`. Default: `true`. */
+	readonly strict?: boolean
+	/** Holds the RGB background color used to composite transparent pixels. */
+	readonly background?: RGBColor
+}
+
+/**
+ * Carries upsampled 8-bit component samples decoded from a JPEG stream prior to CMYK ink blending.
+ *
+ * @remarks
+ * `channels` equals the frame's component count (`1`, `3`, or `4`). Single-channel streams hold
+ * luminance; three-channel streams hold RGB (converting YCbCr when applicable); four-channel
+ * streams convert Adobe `APP14` transform `2` (YCCK) to inverted CMYK bytes (`[255-R, 255-G,
+ * 255-B, K]`) and preserve raw four-channel CMYK samples otherwise. `inverted` is `true` only
+ * when a four-channel stream carries Adobe `APP14` transform `0` or `2` (`0` full ink, `255` zero
+ * ink), and `false` otherwise.
+ *
+ * @example
+ * ```ts
+ * const raster: JPEGRaster = {
+ * 	width: 1,
+ * 	height: 1,
+ * 	channels: 4,
+ * 	inverted: true,
+ * 	samples: Uint8Array.of(0, 0, 0, 255),
+ * }
+ * ```
+ */
+export interface JPEGRaster {
+	/** Holds the width in pixels. */
+	readonly width: number
+	/** Holds the height in pixels. */
+	readonly height: number
+	/** Holds the interleaved sample channel count (`1`, `3`, or `4`). */
+	readonly channels: 1 | 3 | 4
+	/** Holds whether four-channel samples carry Adobe `APP14` inverted CMYK polarity. */
+	readonly inverted: boolean
+	/** Holds the interleaved 8-bit sample bytes (`width * height * channels`). */
+	readonly samples: Uint8Array<ArrayBuffer>
 }
 
 /**
@@ -539,14 +608,17 @@ export interface DeflateEncoderInterface {
 }
 
 /**
- * Configures a {@link PNGDecoder} with checksum checks, strict framing enforcement, and allocation limits.
+ * Configures a {@link PNGDecoder} with checksum checks, strict framing enforcement, background compositing, and allocation limits.
  *
  * @remarks
  * `checksum` defaults to `true` and verifies chunk CRC-32 and zlib Adler-32 checksums; `false` skips
  * checksum verification. `strict` defaults to `true` and enforces W3C chunk order, consecutive `IDAT`
  * chunks, exact 12-byte `IEND` termination at EOF, and standard zlib framing; `false` admits Apple
  * `CgBI` raw-deflate streams, non-consecutive `IDAT` chunks, multi-`PLTE` overlays, bare `IEND`, and
- * prefix-inflate truncation matching `stb_image` 2.32.
+ * prefix-inflate truncation matching `stb_image` 2.32. When `background` is supplied, transparent
+ * alpha and `tRNS` pixels composite over `background` using straight-alpha blending; Apple `CgBI`
+ * streams typically store premultiplied alpha, so `background` on `CgBI` streams blends raw channel
+ * values without unpremultiplying or swapping BGR channels.
  *
  * @example
  * ```ts
@@ -558,6 +630,8 @@ export interface PNGDecoderOptions {
 	readonly checksum?: boolean
 	/** Enforces strict W3C PNG framing when `true`; admits `stb_image`-compatible variants when `false`. Default: `true`. */
 	readonly strict?: boolean
+	/** Holds the RGB background color used to composite transparent pixels. */
+	readonly background?: RGBColor
 	/** Holds optional allocation caps checked before decoding pixels. */
 	readonly limits?: ImageLimits
 }
@@ -630,6 +704,8 @@ export interface JPEGDecoderInterface {
 	header(): JPEGFrame
 	/** Decodes the JPEG byte stream into an 8-bit RGB24 {@link Raster}. */
 	decode(): Raster<ArrayBuffer>
+	/** Decodes upsampled component samples without blending four-channel CMYK into RGB. */
+	raster(): JPEGRaster
 }
 
 /**

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createJPEGDecoder, isImageError, JPEGDecoder } from '@src/core'
+import { createJPEGDecoder, isImageError, isJPEGRaster, JPEGDecoder } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import {
 	buildImageFixtureBadTableJPEG,
@@ -226,5 +226,226 @@ describe('JPEGDecoder', () => {
 			const error = captureImageFixtureError(() => new JPEGDecoder(bad).decode())
 			expect(isImageError(error) && error.code === 'FORMAT').toBe(true)
 		}
+	})
+
+	it('decodes 1-channel, 3-channel, and 4-channel baseline and progressive JPEGs through raster() with strict CMYK polarity and byte limits', () => {
+		const gray = buildImageFixtureJPEG({ width: 8, height: 8 })
+		const grayRaster = createJPEGDecoder(gray).raster()
+		expect(isJPEGRaster(grayRaster)).toBe(true)
+		expect(grayRaster.channels).toBe(1)
+		expect(grayRaster.inverted).toBe(false)
+		expect(grayRaster.samples.length).toBe(64)
+		expect(grayRaster.samples[0]).toBe(128)
+
+		// 1-channel and 3-channel streams keep inverted: false even with APP14 transform 0 or 2.
+		const grayWithAdobe = buildImageFixtureJPEG({ width: 8, height: 8, adobeTransform: 0 })
+		expect(new JPEGDecoder(grayWithAdobe).raster().inverted).toBe(false)
+		const threeComp = [
+			{ id: 1, h: 1, v: 1 },
+			{ id: 2, h: 1, v: 1 },
+			{ id: 3, h: 1, v: 1 },
+		] as const
+		const ycbcrWithAdobe = buildImageFixtureJPEG({
+			width: 8,
+			height: 8,
+			components: threeComp,
+			adobeTransform: 2,
+		})
+		const threeRaster = new JPEGDecoder(ycbcrWithAdobe).raster()
+		expect(threeRaster.channels).toBe(3)
+		expect(threeRaster.inverted).toBe(false)
+		expect(threeRaster.samples).toStrictEqual(new JPEGDecoder(ycbcrWithAdobe).decode().samples)
+
+		// 4-channel baseline and progressive with APP14 transforms 0, 1, 2, and absent.
+		const fourComp = [
+			{ id: 1, h: 1, v: 1 },
+			{ id: 2, h: 1, v: 1 },
+			{ id: 3, h: 1, v: 1 },
+			{ id: 4, h: 1, v: 1 },
+		] as const
+		for (const progressive of [false, true]) {
+			const cmyk = buildImageFixtureJPEG({
+				width: 8,
+				height: 8,
+				components: fourComp,
+				adobeTransform: 0,
+				progressive,
+			})
+			const cmykRaster = new JPEGDecoder(cmyk).raster()
+			expect(isJPEGRaster(cmykRaster)).toBe(true)
+			expect(cmykRaster.channels).toBe(4)
+			expect(cmykRaster.inverted).toBe(true)
+			expect(cmykRaster.samples.subarray(0, 4)).toStrictEqual(Uint8Array.of(128, 128, 128, 128))
+
+			const ycck = buildImageFixtureJPEG({
+				width: 8,
+				height: 8,
+				components: fourComp,
+				adobeTransform: 2,
+				progressive,
+			})
+			const ycckRaster = new JPEGDecoder(ycck).raster()
+			expect(ycckRaster.channels).toBe(4)
+			expect(ycckRaster.inverted).toBe(true)
+			expect(ycckRaster.samples.subarray(0, 4)).toStrictEqual(Uint8Array.of(127, 127, 127, 128))
+
+			const bareFour = buildImageFixtureJPEG({
+				width: 8,
+				height: 8,
+				components: fourComp,
+				progressive,
+			})
+			const bareYcbcr = new JPEGDecoder(bareFour).raster()
+			const bareCmyk = new JPEGDecoder(bareFour, { fallback: 'cmyk' }).raster()
+			expect(bareYcbcr.channels).toBe(4)
+			expect(bareYcbcr.inverted).toBe(false)
+			expect(bareCmyk.inverted).toBe(false)
+			expect(bareYcbcr.samples.subarray(0, 4)).toStrictEqual(Uint8Array.of(128, 128, 128, 128))
+		}
+
+		// Non-gray 4-component streams with transform=1 or undefined stay raw CMYK (never YCbCr->RGB).
+		const dqt = new Uint8Array(69)
+		dqt[0] = 0xff
+		dqt[1] = 0xdb
+		dqt[2] = 0x00
+		dqt[3] = 67
+		dqt[4] = 0x00
+		dqt.fill(1, 5, 69)
+		const dhtDC7 = Uint8Array.of(
+			0xff,
+			0xc4,
+			0x00,
+			20,
+			0x00,
+			1,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0x07,
+		)
+		const dhtAC = Uint8Array.of(
+			0xff,
+			0xc4,
+			0x00,
+			20,
+			0x10,
+			1,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0x00,
+		)
+		const sof = Uint8Array.of(
+			0xff,
+			0xc0,
+			0x00,
+			20,
+			8,
+			0,
+			8,
+			0,
+			8,
+			4,
+			1,
+			0x11,
+			0,
+			2,
+			0x11,
+			0,
+			3,
+			0x11,
+			0,
+			4,
+			0x11,
+			0,
+		)
+		const sos = Uint8Array.of(0xff, 0xda, 0x00, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0)
+		// 4 blocks x (1-bit DC sym7=0, 7-bit DC diff, 1-bit AC EOB=0) = 36 bits, scaled by 1/8 IDCT DC factor:
+		// Comp 0 diff=+64 -> 136, Comp 1 diff=+100 -> 141, Comp 2 diff=-100 -> 116, Comp 3 diff=-127 -> 112
+		// Bitstream: 0 1000000 0 | 0 1100100 0 | 0 0011011 0 | 0 0000000 0 | 0000
+		const entropy = Uint8Array.of(0x40, 0x32, 0x06, 0xc0, 0x00)
+		const rawOneStream = joinImageFixtureBytes([
+			Uint8Array.of(0xff, 0xd8),
+			Uint8Array.of(0xff, 0xee, 0x00, 14, 0x41, 0x64, 0x6f, 0x62, 0x65, 0, 0, 100, 0, 0, 0, 1),
+			dqt,
+			dhtDC7,
+			dhtAC,
+			sof,
+			sos,
+			entropy,
+			Uint8Array.of(0xff, 0xd9),
+		])
+		const rawOneRaster = new JPEGDecoder(rawOneStream).raster()
+		expect(rawOneRaster.channels).toBe(4)
+		expect(rawOneRaster.inverted).toBe(false)
+		expect(rawOneRaster.samples.subarray(0, 4)).toStrictEqual(Uint8Array.of(136, 141, 116, 112))
+
+		const rawAbsentStream = joinImageFixtureBytes([
+			Uint8Array.of(0xff, 0xd8),
+			dqt,
+			dhtDC7,
+			dhtAC,
+			sof,
+			sos,
+			entropy,
+			Uint8Array.of(0xff, 0xd9),
+		])
+		const rawAbsentRaster = new JPEGDecoder(rawAbsentStream).raster()
+		expect(rawAbsentRaster.channels).toBe(4)
+		expect(rawAbsentRaster.inverted).toBe(false)
+		expect(rawAbsentRaster.samples.subarray(0, 4)).toStrictEqual(Uint8Array.of(136, 141, 116, 112))
+		// Default decode() still follows fallback: 'ycbcr' (3-channel RGB) without routing through 4-channel raster().
+		expect(new JPEGDecoder(rawAbsentStream).decode().samples.length).toBe(192)
+
+		// Real-world cmyk.jpg fixture preserves 4 channels in raster().
+		const fixtureRoot = join(process.cwd(), 'tests/fixtures/jpeg')
+		const cmykBytes = new Uint8Array(readFileSync(join(fixtureRoot, 'cmyk.jpg')))
+		const cmykFileRaster = new JPEGDecoder(cmykBytes).raster()
+		expect(isJPEGRaster(cmykFileRaster)).toBe(true)
+		expect(cmykFileRaster.channels).toBe(4)
+		expect(cmykFileRaster.inverted).toBe(true)
+
+		// Tight limits.bytes: 16x16 4-ch 4:2:0 fits 3-ch decode() (768 bytes, coeffBytes=896<=1600) while raster() (1024 bytes) throws LIMIT.
+		const subsampledFour = buildImageFixtureJPEG({
+			width: 16,
+			height: 16,
+			components: [
+				{ id: 1, h: 2, v: 2 },
+				{ id: 2, h: 1, v: 1 },
+				{ id: 3, h: 1, v: 1 },
+				{ id: 4, h: 1, v: 1 },
+			],
+		})
+		const tightDecoder = new JPEGDecoder(subsampledFour, { limits: { bytes: 800 } })
+		expect(tightDecoder.decode().samples.length).toBe(768)
+		const rasterLimitErr = captureImageFixtureError(() => tightDecoder.raster())
+		expect(isImageError(rasterLimitErr) && rasterLimitErr.code === 'LIMIT').toBe(true)
+
+		// 1-ch 8x8 fits 64-byte raster() budget even when < 192 bytes.
+		expect(new JPEGDecoder(gray, { limits: { bytes: 64 } }).raster().samples.length).toBe(64)
 	})
 })

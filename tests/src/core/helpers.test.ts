@@ -1,5 +1,6 @@
 import {
 	buildPNGChunk,
+	buildPNGImage,
 	checkRaster,
 	composeRasters,
 	computeAdler32,
@@ -7,11 +8,14 @@ import {
 	computeCRC32,
 	computeJPEGIDCT,
 	computeJPEGIDCTPass,
+	computePNGScanlineBytes,
 	computeResampleValue,
+	CRC32_TABLES,
 	cropRaster,
 	detectImageFormat,
 	detectImageMIME,
 	encodePNGRow,
+	encodePNGScanlines,
 	encodePNGStream,
 	isImageError,
 	matchesGIF,
@@ -28,6 +32,7 @@ import {
 	readPNGFile,
 	readPNGHeader,
 	readPNGPixels,
+	readPNGRaster,
 	readPNGSample,
 	readWebPHeader,
 	resizeRasterArea,
@@ -446,5 +451,107 @@ describe('core image helpers', () => {
 				descriptor ?? { value: undefined, configurable: true, writable: true },
 			)
 		}
+	})
+
+	it('exposes frozen CRC32_TABLES, custom CRC32Handler, owned tRNS copy, and shared PNG framing helpers', () => {
+		expect(Object.isFrozen(CRC32_TABLES)).toBe(true)
+		expect(CRC32_TABLES.length).toBe(1024)
+
+		const calls: number[] = []
+		const raster = buildImageFixtureRaster(3, 2)
+		const scanlines = encodePNGScanlines(raster, 0)
+		expect(scanlines.length).toBe(2 * (3 * 3 + 1))
+		expect(scanlines[0]).toBe(0)
+		const adaptive = encodePNGScanlines(raster)
+		expect(adaptive.length).toBe(scanlines.length)
+
+		const ihdr = new Uint8Array(13)
+		new DataView(ihdr.buffer).setUint32(0, 3, false)
+		new DataView(ihdr.buffer).setUint32(4, 2, false)
+		ihdr[8] = 8
+		ihdr[9] = 2
+		const png = buildPNGImage(
+			3,
+			2,
+			readPNGFile(new PNGEncoder(raster).encode()).stream,
+			(bytes) => {
+				calls.push(bytes.length)
+				return computeCRC32(bytes)
+			},
+		)
+		expect(calls.length).toBe(3)
+		expect(
+			scanPNGChunks(png, (bytes) => {
+				calls.push(bytes.length)
+				return computeCRC32(bytes)
+			}).length,
+		).toBe(3)
+		expect(
+			buildPNGChunk('tEXt', Uint8Array.of(65, 0, 66), (bytes) => {
+				calls.push(bytes.length)
+				return computeCRC32(bytes)
+			}).length,
+		).toBe(15)
+		expect(
+			readPNGFile(png, undefined, (bytes) => {
+				calls.push(bytes.length)
+				return computeCRC32(bytes)
+			}).header.width,
+		).toBe(3)
+		expect(calls.length).toBe(10)
+
+		const badCRCErr = captureImageFixtureError(() =>
+			Reflect.apply(buildPNGChunk, undefined, ['IEND', new Uint8Array(0), 'not-fn']),
+		)
+		expect(isImageError(badCRCErr) && badCRCErr.code === 'ARGUMENT').toBe(true)
+		const badScanCRCErr = captureImageFixtureError(() =>
+			Reflect.apply(scanPNGChunks, undefined, [png, 42]),
+		)
+		expect(isImageError(badScanCRCErr) && badScanCRCErr.code === 'ARGUMENT').toBe(true)
+		const badReadCRCErr = captureImageFixtureError(() =>
+			Reflect.apply(readPNGFile, undefined, [png, undefined, null]),
+		)
+		expect(isImageError(badReadCRCErr) && badReadCRCErr.code === 'ARGUMENT').toBe(true)
+		const badBuildCRCErr = captureImageFixtureError(() =>
+			Reflect.apply(buildPNGImage, undefined, [1, 1, Uint8Array.of(0), {}]),
+		)
+		expect(isImageError(badBuildCRCErr) && badBuildCRCErr.code === 'ARGUMENT').toBe(true)
+
+		// readPNGFile omits transparency when absent and owns a copy when present.
+		const noTrns = readPNGFile(png)
+		expect(Object.hasOwn(noTrns, 'transparency')).toBe(false)
+		const withTrnsBytes = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 8,
+			color: 0,
+			transparency: Uint8Array.of(0, 42),
+			scanlines: Uint8Array.of(0, 42),
+		})
+		const withTrns = readPNGFile(withTrnsBytes)
+		expect(withTrns.transparency).toStrictEqual(Uint8Array.of(0, 42))
+		withTrns.transparency?.fill(0)
+		expect(readPNGFile(withTrnsBytes).transparency).toStrictEqual(Uint8Array.of(0, 42))
+
+		// computePNGScanlineBytes & readPNGRaster handle non-interlaced and Adam7 PNGs with strict & background options.
+		expect(
+			computePNGScanlineBytes({ width: 2, height: 1, depth: 8, color: 2, interlaced: false }),
+		).toBe(7)
+		expect(
+			computePNGScanlineBytes({ width: 2, height: 2, depth: 8, color: 2, interlaced: true }),
+		).toBe(15)
+		expect(readPNGRaster(scanlines, noTrns, { strict: true })).toStrictEqual(raster)
+		const rgbaBytes = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 8,
+			color: 6,
+			scanlines: Uint8Array.of(0, 0, 0, 0, 0),
+		})
+		expect(
+			readPNGRaster(Uint8Array.of(0, 0, 0, 0, 0), readPNGFile(rgbaBytes), {
+				background: [7, 8, 9],
+			}).samples,
+		).toStrictEqual(Uint8Array.of(7, 8, 9))
 	})
 })

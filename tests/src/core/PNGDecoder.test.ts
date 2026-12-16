@@ -167,4 +167,145 @@ describe('PNGDecoder', () => {
 		// 8x chunks would take ~64x under O(C^2); O(C) stays well below 20x.
 		expect(largeMs / smallMs).toBeLessThan(20)
 	})
+
+	it('composites RGBA, GA, palette tRNS, and raw 1..16-bit key tRNS pixels over opt-in background', () => {
+		// RGBA 8-bit: alpha=0, alpha=255, alpha=128 over [40, 50, 200]
+		// Integer blend for c=200, bg=40, a=128: t=200*128+40*127+128=30808 -> (30808 + 120) >> 8 = 120
+		const rgba8 = buildImageFixturePNG({
+			width: 3,
+			height: 1,
+			depth: 8,
+			color: 6,
+			scanlines: Uint8Array.of(0, 10, 20, 30, 0, 11, 22, 33, 255, 200, 100, 0, 128),
+		})
+		expect(new PNGDecoder(rgba8).decode().samples).toStrictEqual(
+			Uint8Array.of(10, 20, 30, 11, 22, 33, 200, 100, 0),
+		)
+		expect(new PNGDecoder(rgba8, { background: [40, 50, 200] }).decode().samples).toStrictEqual(
+			Uint8Array.of(40, 50, 200, 11, 22, 33, 120, 75, 100),
+		)
+
+		// GA 8-bit and 16-bit over [10, 20, 30]
+		const ga8 = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 8,
+			color: 4,
+			scanlines: Uint8Array.of(0, 200, 0, 200, 128),
+		})
+		expect(new PNGDecoder(ga8, { background: [10, 20, 30] }).decode().samples).toStrictEqual(
+			Uint8Array.of(10, 20, 30, 105, 110, 115),
+		)
+		const ga16 = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 16,
+			color: 4,
+			scanlines: Uint8Array.of(0, 200, 0, 0, 0),
+		})
+		expect(new PNGDecoder(ga16, { background: [10, 20, 30] }).decode().samples).toStrictEqual(
+			Uint8Array.of(10, 20, 30),
+		)
+
+		// Palette tRNS across depths 1, 4, and 8 (omitted trailing indices stay opaque 255).
+		const palette = Uint8Array.of(10, 20, 30, 200, 100, 0, 50, 60, 70)
+		const pal8 = buildImageFixturePNG({
+			width: 3,
+			height: 1,
+			depth: 8,
+			color: 3,
+			palette,
+			transparency: Uint8Array.of(0, 128),
+			scanlines: Uint8Array.of(0, 0, 1, 2),
+		})
+		expect(new PNGDecoder(pal8, { background: [40, 50, 200] }).decode().samples).toStrictEqual(
+			Uint8Array.of(40, 50, 200, 120, 75, 100, 50, 60, 70),
+		)
+		const pal1 = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 1,
+			color: 3,
+			palette: Uint8Array.of(1, 2, 3, 200, 100, 0),
+			transparency: Uint8Array.of(0),
+			scanlines: Uint8Array.of(0, 0b0100_0000),
+		})
+		expect(new PNGDecoder(pal1, { background: [9, 8, 7] }).decode().samples).toStrictEqual(
+			Uint8Array.of(9, 8, 7, 200, 100, 0),
+		)
+
+		// Grayscale tRNS keys compared against raw unscaled samples at depths 1, 2, 4, 8, and 16-bit BE.
+		const gray1Key = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 1,
+			color: 0,
+			transparency: Uint8Array.of(0, 1),
+			scanlines: Uint8Array.of(0, 0b1000_0000),
+		})
+		expect(new PNGDecoder(gray1Key, { background: [5, 6, 7] }).decode().samples).toStrictEqual(
+			Uint8Array.of(5, 6, 7, 0, 0, 0),
+		)
+		const gray4Key = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 4,
+			color: 0,
+			transparency: Uint8Array.of(0, 15),
+			scanlines: Uint8Array.of(0, 0xf1),
+		})
+		expect(new PNGDecoder(gray4Key, { background: [5, 6, 7] }).decode().samples).toStrictEqual(
+			Uint8Array.of(5, 6, 7, 17, 17, 17),
+		)
+		// 16-bit grayscale key 0x1234 matches [0x12, 0x34] but NOT [0x12, 0x35] (even though high byte matches).
+		const gray16Key = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 16,
+			color: 0,
+			transparency: Uint8Array.of(0x12, 0x34),
+			scanlines: Uint8Array.of(0, 0x12, 0x34, 0x12, 0x35),
+		})
+		expect(new PNGDecoder(gray16Key, { background: [1, 2, 3] }).decode().samples).toStrictEqual(
+			Uint8Array.of(1, 2, 3, 0x12, 0x12, 0x12),
+		)
+
+		// RGB 8-bit and 16-bit tRNS keys.
+		const rgb8Key = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 8,
+			color: 2,
+			transparency: Uint8Array.of(0, 10, 0, 20, 0, 30),
+			scanlines: Uint8Array.of(0, 10, 20, 30, 10, 20, 31),
+		})
+		expect(new PNGDecoder(rgb8Key, { background: [9, 8, 7] }).decode().samples).toStrictEqual(
+			Uint8Array.of(9, 8, 7, 10, 20, 31),
+		)
+		const rgb16Key = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 16,
+			color: 2,
+			transparency: Uint8Array.of(0x0a, 0x01, 0x0b, 0x02, 0x0c, 0x03),
+			scanlines: Uint8Array.of(
+				0,
+				0x0a,
+				0x01,
+				0x0b,
+				0x02,
+				0x0c,
+				0x03,
+				0x0a,
+				0x01,
+				0x0b,
+				0x02,
+				0x0c,
+				0x04,
+			),
+		})
+		expect(new PNGDecoder(rgb16Key, { background: [9, 8, 7] }).decode().samples).toStrictEqual(
+			Uint8Array.of(9, 8, 7, 0x0a, 0x0b, 0x0c),
+		)
+	})
 })

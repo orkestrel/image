@@ -79,6 +79,7 @@ export function buildImageFixturePNG(options: {
 	readonly interlaced?: boolean
 	readonly scanlines: Uint8Array
 	readonly palette?: Uint8Array
+	readonly transparency?: Uint8Array
 	readonly trailingInflated?: Uint8Array
 }): Uint8Array<ArrayBuffer> {
 	const ihdr = new Uint8Array(13)
@@ -97,6 +98,7 @@ export function buildImageFixturePNG(options: {
 		Uint8Array.from(PNG_SIGNATURE),
 		buildPNGChunk('IHDR', ihdr),
 		...(options.palette !== undefined ? [buildPNGChunk('PLTE', options.palette)] : []),
+		...(options.transparency !== undefined ? [buildPNGChunk('tRNS', options.transparency)] : []),
 		buildPNGChunk('IDAT', compressed),
 		buildPNGChunk('IEND', new Uint8Array(0)),
 	]

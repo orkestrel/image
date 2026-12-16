@@ -3,13 +3,15 @@ import {
 	createPNGEncoder,
 	ImageError,
 	InflateDecoder,
+	isImageError,
+	PNG_DIMENSION_LIMIT,
 	PNGDecoder,
 	PNGEncoder,
 	readPNGFile,
 	scanPNGChunks,
 } from '@src/core'
 import { describe, expect, it } from 'vitest'
-import { buildImageFixtureRaster } from '../../setup.js'
+import { buildImageFixtureRaster, captureImageFixtureError } from '../../setup.js'
 
 describe('PNGEncoder', () => {
 	it('encodes compressed and stored PNGs that round-trip strictly through PNGDecoder', () => {
@@ -48,5 +50,19 @@ describe('PNGEncoder', () => {
 			const scanlines = new InflateDecoder(readPNGFile(png).stream).decompress()
 			expect([0, 1, 3]).toContain(scanlines[0])
 		}
+	})
+
+	it('enforces PNG_DIMENSION_LIMIT before scanline allocation in encode and stored', () => {
+		const oversizedWidth = PNG_DIMENSION_LIMIT + 1
+		const oversized = {
+			width: oversizedWidth,
+			height: 1,
+			samples: new Uint8Array(oversizedWidth * 3),
+		}
+		const encoder = new PNGEncoder(oversized)
+		const encodeErr = captureImageFixtureError(() => encoder.encode())
+		const storedErr = captureImageFixtureError(() => encoder.stored())
+		expect(isImageError(encodeErr) && encodeErr.code === 'LIMIT').toBe(true)
+		expect(isImageError(storedErr) && storedErr.code === 'LIMIT').toBe(true)
 	})
 })

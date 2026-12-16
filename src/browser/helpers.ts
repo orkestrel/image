@@ -1,20 +1,28 @@
-import type { ImageRegion, Raster, RGBColor } from '@src/core'
+import type { ImageLimits, ImageRegion, Raster, RGBColor } from '@src/core'
 import type {
 	BrowserBitmapDecodeOptions,
 	BrowserCanvasTarget,
 	BrowserImageDecodeOptions,
 	BrowserResizeOptions,
 } from './types.js'
-import { isFiniteNumber, isSafeInteger, isUint8Array } from '@orkestrel/contract'
+import {
+	isFiniteNumber,
+	isFunction,
+	isSafeInteger,
+	isString,
+	isUint8Array,
+} from '@orkestrel/contract'
 import {
 	checkRaster,
 	detectImageFormat,
 	ImageError,
 	isImageError,
+	isImageLimits,
 	isImageRegion,
 	isRGBColor,
 	readImageDimensions,
 } from '@src/core'
+import { BROWSER_IMAGE_LIMITS } from './constants.js'
 import {
 	isBrowserBitmapDecodeOptions,
 	isBrowserImageDecodeOptions,
@@ -167,9 +175,16 @@ export function drawRasterToCanvas(
 /**
  * Reads pixels from a 2D canvas target into an 8-bit RGB24 {@link Raster}.
  *
+ * @remarks
+ * Limits are checked against the selected `region` (or full canvas when omitted) and enforce
+ * `4 * width * height` bytes for the browser `getImageData` RGBA allocation. When `limits` is
+ * omitted, defaults to {@link BROWSER_IMAGE_LIMITS} (`side: 16_384`, `pixels: 67_108_864`,
+ * `bytes: 268_435_456`).
+ *
  * @param source - Source `HTMLCanvasElement` or `OffscreenCanvas`
  * @param region - Optional sub-rectangle to read
  * @param background - Optional RGB background color for straight-alpha compositing
+ * @param limits - Optional dimension, pixel, and byte caps checked before reading pixels
  * @returns Read RGB24 raster
  *
  * @example
@@ -181,12 +196,18 @@ export function readCanvasRaster(
 	source: BrowserCanvasTarget,
 	region?: ImageRegion,
 	background?: RGBColor,
+	limits?: ImageLimits,
 ): Raster<ArrayBuffer> {
 	if (region !== undefined && !isImageRegion(region)) {
 		throw new ImageError('Canvas read region must satisfy ImageRegion.', { code: 'ARGUMENT' })
 	}
 	if (background !== undefined && !isRGBColor(background)) {
 		throw new ImageError('Background color must be a valid RGBColor triple.', { code: 'ARGUMENT' })
+	}
+	if (limits !== undefined && !isImageLimits(limits)) {
+		throw new ImageError('Canvas read limits must be a valid ImageLimits record.', {
+			code: 'ARGUMENT',
+		})
 	}
 	const x = region?.x ?? 0
 	const y = region?.y ?? 0
@@ -205,18 +226,23 @@ export function readCanvasRaster(
 			{ code: 'ARGUMENT', context: { x, y, width, height } },
 		)
 	}
+	const effectiveLimits = {
+		side: limits?.side ?? BROWSER_IMAGE_LIMITS.side,
+		pixels: limits?.pixels ?? BROWSER_IMAGE_LIMITS.pixels,
+		bytes: limits?.bytes ?? BROWSER_IMAGE_LIMITS.bytes,
+	}
 	const pixels = width * height
-	const rgbBytes = pixels * 3
+	const rgbaBytes = pixels * 4
 	if (
-		width > 16_384 ||
-		height > 16_384 ||
-		pixels > 67_108_864 ||
-		!Number.isSafeInteger(rgbBytes) ||
-		rgbBytes > 268_435_456
+		width > effectiveLimits.side ||
+		height > effectiveLimits.side ||
+		pixels > effectiveLimits.pixels ||
+		!Number.isSafeInteger(rgbaBytes) ||
+		rgbaBytes > effectiveLimits.bytes
 	) {
 		throw new ImageError(
-			`Canvas read dimensions ${width}x${height} exceed default safety limits.`,
-			{ code: 'LIMIT', context: { width, height } },
+			`Canvas read dimensions ${width}x${height} exceed the configured ImageLimits budget.`,
+			{ code: 'LIMIT', context: { width, height, limits: effectiveLimits } },
 		)
 	}
 	const context = source.getContext('2d', { willReadFrequently: true })
@@ -281,8 +307,14 @@ export async function rasterToBitmap(raster: Raster, signal?: AbortSignal): Prom
 /**
  * Reads pixels from a browser `ImageBitmap` into an 8-bit RGB24 {@link Raster}.
  *
+ * @remarks
+ * Validates `limits` and checks `bitmap.width`, `bitmap.height`, pixel area, and `4 * pixels` RGBA
+ * byte budget against `limits` (defaulting to {@link BROWSER_IMAGE_LIMITS}: `side: 16_384`,
+ * `pixels: 67_108_864`, `bytes: 268_435_456`) before allocating the scratch `OffscreenCanvas`.
+ *
  * @param bitmap - Source `ImageBitmap`
  * @param background - Optional RGB background color for straight-alpha compositing
+ * @param limits - Optional dimension, pixel, and byte caps checked before allocating a scratch canvas
  * @returns Read RGB24 raster
  *
  * @example
@@ -290,7 +322,11 @@ export async function rasterToBitmap(raster: Raster, signal?: AbortSignal): Prom
  * const raster = readBitmapRaster(bitmap)
  * ```
  */
-export function readBitmapRaster(bitmap: ImageBitmap, background?: RGBColor): Raster<ArrayBuffer> {
+export function readBitmapRaster(
+	bitmap: ImageBitmap,
+	background?: RGBColor,
+	limits?: ImageLimits,
+): Raster<ArrayBuffer> {
 	if (bitmap.width <= 0 || bitmap.height <= 0) {
 		throw new ImageError(
 			`Cannot read pixels from a closed or empty ImageBitmap (${bitmap.width}x${bitmap.height}).`,
@@ -299,6 +335,33 @@ export function readBitmapRaster(bitmap: ImageBitmap, background?: RGBColor): Ra
 	}
 	if (background !== undefined && !isRGBColor(background)) {
 		throw new ImageError('Background color must be a valid RGBColor triple.', { code: 'ARGUMENT' })
+	}
+	if (limits !== undefined && !isImageLimits(limits)) {
+		throw new ImageError('Bitmap read limits must be a valid ImageLimits record.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const effectiveLimits = {
+		side: limits?.side ?? BROWSER_IMAGE_LIMITS.side,
+		pixels: limits?.pixels ?? BROWSER_IMAGE_LIMITS.pixels,
+		bytes: limits?.bytes ?? BROWSER_IMAGE_LIMITS.bytes,
+	}
+	const pixels = bitmap.width * bitmap.height
+	const rgbaBytes = pixels * 4
+	if (
+		bitmap.width > effectiveLimits.side ||
+		bitmap.height > effectiveLimits.side ||
+		pixels > effectiveLimits.pixels ||
+		!Number.isSafeInteger(rgbaBytes) ||
+		rgbaBytes > effectiveLimits.bytes
+	) {
+		throw new ImageError(
+			`ImageBitmap dimensions ${bitmap.width}x${bitmap.height} exceed the configured ImageLimits budget.`,
+			{
+				code: 'LIMIT',
+				context: { width: bitmap.width, height: bitmap.height, limits: effectiveLimits },
+			},
+		)
 	}
 	if (typeof OffscreenCanvas !== 'function') {
 		throw new ImageError('OffscreenCanvas is unavailable in this runtime.', { code: 'UNSUPPORTED' })
@@ -319,7 +382,7 @@ export function readBitmapRaster(bitmap: ImageBitmap, background?: RGBColor): Ra
 				cause,
 			})
 		}
-		return readCanvasRaster(canvas, undefined, background)
+		return readCanvasRaster(canvas, undefined, background, limits)
 	} finally {
 		canvas.width = 0
 		canvas.height = 0
@@ -328,6 +391,10 @@ export function readBitmapRaster(bitmap: ImageBitmap, background?: RGBColor): Ra
 
 /**
  * Decodes an encoded image `Blob` or byte array into a browser `ImageBitmap` with limit checks.
+ *
+ * @remarks
+ * When `options.limits` is omitted, defaults to {@link BROWSER_IMAGE_LIMITS} (`side: 16_384`,
+ * `pixels: 67_108_864`, `bytes: 268_435_456`).
  *
  * @param source - Encoded image `Blob` or byte sequence
  * @param options - Optional raw decoding toggle, allocation limits, and cancellation signal
@@ -366,9 +433,9 @@ export async function decodeBrowserBitmap(
 	}
 	const limits = options?.limits
 	const effectiveLimits = {
-		side: limits?.side ?? 16_384,
-		pixels: limits?.pixels ?? 67_108_864,
-		bytes: limits?.bytes ?? 268_435_456,
+		side: limits?.side ?? BROWSER_IMAGE_LIMITS.side,
+		pixels: limits?.pixels ?? BROWSER_IMAGE_LIMITS.pixels,
+		bytes: limits?.bytes ?? BROWSER_IMAGE_LIMITS.bytes,
 	}
 	const sourceSize = source instanceof Blob ? source.size : source.length
 	if (sourceSize > effectiveLimits.bytes) {
@@ -465,7 +532,7 @@ export async function decodeBrowserImage(
 		...(options?.signal !== undefined ? { signal: options.signal } : {}),
 	})
 	try {
-		return readBitmapRaster(bitmap, options?.background)
+		return readBitmapRaster(bitmap, options?.background, options?.limits)
 	} finally {
 		bitmap.close()
 	}
@@ -672,6 +739,54 @@ export async function encodeCanvasWebP(
 }
 
 /**
+ * Draws an 8-bit RGB24 {@link Raster} onto a temporary `OffscreenCanvas`, encodes it through `encoder`, and returns the encoded bytes.
+ *
+ * @param raster - Source RGB24 raster
+ * @param encoder - Callback encoding the drawn canvas into a `Blob`
+ * @param label - Format label used in abort diagnostics
+ * @param signal - Optional cancellation signal
+ * @returns Encoded image bytes
+ *
+ * @example
+ * ```ts
+ * const png = await encodeBrowserRaster(raster, (canvas) => encodeCanvasPNG(canvas), 'PNG')
+ * ```
+ */
+export async function encodeBrowserRaster(
+	raster: Raster,
+	encoder: (canvas: BrowserCanvasTarget) => Promise<Blob>,
+	label: string,
+	signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+	if (!isFunction(encoder) || !isString(label) || label.length === 0) {
+		throw new ImageError('encodeBrowserRaster requires an encoder callback and non-empty label.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (signal?.aborted) {
+		throw new ImageError(`Browser ${label} encoding was aborted.`, {
+			code: 'ABORT',
+			cause: signal.reason,
+		})
+	}
+	const canvas = drawRasterToCanvas(raster)
+	try {
+		const blob = await encoder(canvas)
+		const buffer = await blob.arrayBuffer()
+		if (signal?.aborted) {
+			throw new ImageError(`Browser ${label} encoding was aborted.`, {
+				code: 'ABORT',
+				cause: signal.reason,
+			})
+		}
+		return new Uint8Array(buffer)
+	} finally {
+		canvas.width = 0
+		canvas.height = 0
+	}
+}
+
+/**
  * Encodes an 8-bit RGB24 {@link Raster} directly to PNG bytes using native browser canvas encoding.
  *
  * @param raster - Source RGB24 raster
@@ -687,27 +802,7 @@ export async function encodeBrowserPNG(
 	raster: Raster,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	if (signal?.aborted) {
-		throw new ImageError('Browser PNG encoding was aborted.', {
-			code: 'ABORT',
-			cause: signal.reason,
-		})
-	}
-	const canvas = drawRasterToCanvas(raster)
-	try {
-		const blob = await encodeCanvasPNG(canvas, signal)
-		const buffer = await blob.arrayBuffer()
-		if (signal?.aborted) {
-			throw new ImageError('Browser PNG encoding was aborted.', {
-				code: 'ABORT',
-				cause: signal.reason,
-			})
-		}
-		return new Uint8Array(buffer)
-	} finally {
-		canvas.width = 0
-		canvas.height = 0
-	}
+	return encodeBrowserRaster(raster, (canvas) => encodeCanvasPNG(canvas, signal), 'PNG', signal)
 }
 
 /**
@@ -728,27 +823,12 @@ export async function encodeBrowserJPEG(
 	quality?: number,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	if (signal?.aborted) {
-		throw new ImageError('Browser JPEG encoding was aborted.', {
-			code: 'ABORT',
-			cause: signal.reason,
-		})
-	}
-	const canvas = drawRasterToCanvas(raster)
-	try {
-		const blob = await encodeCanvasJPEG(canvas, quality, signal)
-		const buffer = await blob.arrayBuffer()
-		if (signal?.aborted) {
-			throw new ImageError('Browser JPEG encoding was aborted.', {
-				code: 'ABORT',
-				cause: signal.reason,
-			})
-		}
-		return new Uint8Array(buffer)
-	} finally {
-		canvas.width = 0
-		canvas.height = 0
-	}
+	return encodeBrowserRaster(
+		raster,
+		(canvas) => encodeCanvasJPEG(canvas, quality, signal),
+		'JPEG',
+		signal,
+	)
 }
 
 /**
@@ -769,27 +849,12 @@ export async function encodeBrowserWebP(
 	quality?: number,
 	signal?: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	if (signal?.aborted) {
-		throw new ImageError('Browser WebP encoding was aborted.', {
-			code: 'ABORT',
-			cause: signal.reason,
-		})
-	}
-	const canvas = drawRasterToCanvas(raster)
-	try {
-		const blob = await encodeCanvasWebP(canvas, quality, signal)
-		const buffer = await blob.arrayBuffer()
-		if (signal?.aborted) {
-			throw new ImageError('Browser WebP encoding was aborted.', {
-				code: 'ABORT',
-				cause: signal.reason,
-			})
-		}
-		return new Uint8Array(buffer)
-	} finally {
-		canvas.width = 0
-		canvas.height = 0
-	}
+	return encodeBrowserRaster(
+		raster,
+		(canvas) => encodeCanvasWebP(canvas, quality, signal),
+		'WebP',
+		signal,
+	)
 }
 
 /**

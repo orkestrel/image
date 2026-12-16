@@ -3,7 +3,7 @@ import type { ImageFileReadOptions, NativeDeflateOptions, NativeInflateOptions }
 import { closeSync, fstatSync, openSync, readSync, writeFileSync } from 'node:fs'
 import { crc32, deflateRawSync, deflateSync, inflateRawSync, inflateSync } from 'node:zlib'
 import { isCodedError, isSafeInteger, isString, isUint8Array } from '@orkestrel/contract'
-import { ImageError, isImageError, matchesPNG } from '@src/core'
+import { buildPNGChunk, ImageError, isImageError, scanPNGChunks } from '@src/core'
 import {
 	isImageFileReadOptions,
 	isNativeDeflateOptions,
@@ -242,29 +242,7 @@ export function deflateNativeRaw(
  * ```
  */
 export function buildNativePNGChunk(tag: string, body: Uint8Array): Uint8Array<ArrayBuffer> {
-	if (tag.length !== 4) {
-		throw new ImageError(`PNG chunk tag must be 4 ASCII characters; received "${tag}".`, {
-			code: 'ARGUMENT',
-			context: { tag },
-		})
-	}
-	const chunk = new Uint8Array(12 + body.length)
-	const view = new DataView(chunk.buffer)
-	view.setUint32(0, body.length, false)
-	for (let index = 0; index < 4; index += 1) {
-		const code = tag.charCodeAt(index)
-		if (code > 0x7f) {
-			throw new ImageError(`PNG chunk tag "${tag}" must contain ASCII characters only.`, {
-				code: 'ARGUMENT',
-				context: { tag },
-			})
-		}
-		chunk[4 + index] = code
-	}
-	chunk.set(body, 8)
-	const crc = computeNativeCRC32(chunk.subarray(4, 8 + body.length))
-	view.setUint32(8 + body.length, crc, false)
-	return chunk
+	return buildPNGChunk(tag, body, computeNativeCRC32)
 }
 
 /**
@@ -279,69 +257,7 @@ export function buildNativePNGChunk(tag: string, body: Uint8Array): Uint8Array<A
  * ```
  */
 export function scanNativePNGChunks(bytes: Uint8Array): readonly PNGChunk[] {
-	if (!matchesPNG(bytes)) {
-		throw new ImageError('The input does not open with the PNG file signature.', {
-			code: 'FORMAT',
-			context: { length: bytes.length },
-		})
-	}
-	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-	const chunks: PNGChunk[] = []
-	let offset = 8
-	for (let step = 0; step <= bytes.length; step += 1) {
-		if (offset + 12 > bytes.length) {
-			throw new ImageError(
-				`The PNG input ends at byte ${offset}, before a complete chunk header.`,
-				{
-					code: 'FORMAT',
-					context: { offset, length: bytes.length },
-				},
-			)
-		}
-		const length = view.getUint32(offset, false)
-		const tag = String.fromCharCode(
-			bytes[offset + 4] ?? 0,
-			bytes[offset + 5] ?? 0,
-			bytes[offset + 6] ?? 0,
-			bytes[offset + 7] ?? 0,
-		)
-		const end = offset + 12 + length
-		if (length > 0x7fff_ffff || end > bytes.length) {
-			throw new ImageError(
-				`PNG chunk "${tag}" at byte ${offset} declares length ${length}, past ${bytes.length} bytes.`,
-				{ code: 'FORMAT', context: { tag, offset, length } },
-			)
-		}
-		const expected = view.getUint32(offset + 8 + length, false)
-		const actual = computeNativeCRC32(bytes.subarray(offset + 4, offset + 8 + length))
-		if (actual !== expected) {
-			throw new ImageError(
-				`PNG chunk "${tag}" CRC-32 mismatch: expected 0x${expected.toString(16)}, computed 0x${actual.toString(16)}.`,
-				{ code: 'FORMAT', context: { tag, offset, expected, actual } },
-			)
-		}
-		chunks.push({ tag, offset: offset + 8, length, crc: expected })
-		offset = end
-		if (tag === 'IEND') {
-			if (length !== 0) {
-				throw new ImageError(`PNG IEND chunk holds ${length} bytes, not 0.`, {
-					code: 'FORMAT',
-					context: { length },
-				})
-			}
-			if (offset !== bytes.length) {
-				throw new ImageError(
-					`PNG stream contains ${bytes.length - offset} trailing bytes after IEND.`,
-					{ code: 'FORMAT', context: { offset, length: bytes.length } },
-				)
-			}
-			return chunks
-		}
-	}
-	throw new ImageError('The PNG file ends before its IEND chunk.', {
-		code: 'FORMAT',
-		context: { length: bytes.length },
-	})
+	return scanPNGChunks(bytes, computeNativeCRC32)
 }
 
 /**

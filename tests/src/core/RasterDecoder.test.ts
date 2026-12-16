@@ -4,6 +4,7 @@ import {
 	buildImageFixtureCgBIPNG,
 	buildImageFixtureGIF,
 	buildImageFixtureJPEG,
+	buildImageFixturePNG,
 	buildImageFixtureRaster,
 	buildImageFixtureWebP,
 	captureImageFixtureError,
@@ -47,5 +48,17 @@ describe('RasterDecoder', () => {
 			new RasterDecoder(Uint8Array.of(0, 1, 2, 3)).decode(),
 		)
 		expect(isImageError(unknownError) && unknownError.code === 'FORMAT').toBe(true)
+	})
+
+	it('forwards png background option in RasterDecoder', () => {
+		const rgba = buildImageFixturePNG({
+			width: 1,
+			height: 1,
+			depth: 8,
+			color: 6,
+			scanlines: Uint8Array.of(0, 0, 0, 0, 0),
+		})
+		const decoded = new RasterDecoder(rgba, { png: { background: [12, 34, 56] } }).decode()
+		expect(decoded.samples).toStrictEqual(Uint8Array.of(12, 34, 56))
 	})
 })

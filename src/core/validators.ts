@@ -10,11 +10,13 @@ import type {
 	JPEGComponent,
 	JPEGDecoderOptions,
 	JPEGFrame,
+	JPEGRaster,
 	PNGChunk,
 	PNGDecoderOptions,
 	PNGFile,
 	PNGFilter,
 	PNGHeader,
+	PNGRasterOptions,
 	Raster,
 	RasterComposeOptions,
 	RasterDecoderOptions,
@@ -398,19 +400,78 @@ export function isPNGChunk(value: unknown): value is PNGChunk {
  * ```
  */
 export function isPNGFile(value: unknown): value is PNGFile {
-	return holds(
-		() =>
-			isRecord(value) &&
-			INTRINSICS.reflect
+	return holds(() => {
+		if (!isRecord(value)) return false
+		if (
+			!INTRINSICS.reflect
 				.members(value)
 				.every(
-					(key) => key === 'header' || key === 'palette' || key === 'stream' || key === 'wrapped',
-				) &&
+					(key) =>
+						key === 'header' ||
+						key === 'palette' ||
+						key === 'stream' ||
+						key === 'wrapped' ||
+						key === 'transparency',
+				)
+		) {
+			return false
+		}
+		const transparency = value['transparency']
+		return (
 			isPNGHeader(value['header']) &&
 			isUint8Array(value['palette']) &&
 			isUint8Array(value['stream']) &&
-			isBoolean(value['wrapped']),
-	)
+			isBoolean(value['wrapped']) &&
+			(transparency === undefined || isUint8Array(transparency))
+		)
+	})
+}
+
+/**
+ * Checks whether an unknown value satisfies the {@link JPEGRaster} shape with matching sample length and no extra own keys.
+ *
+ * @param value - Value to inspect
+ * @returns True if dimensions are positive integers, `channels` is `1`, `3`, or `4`, `inverted` is boolean, and `samples` holds `width * height * channels` bytes over an `ArrayBuffer`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isJPEGRaster({ width: 1, height: 1, channels: 4, inverted: true, samples: Uint8Array.of(0, 0, 0, 255) }) // true
+ * ```
+ */
+export function isJPEGRaster(value: unknown): value is JPEGRaster {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		if (
+			!INTRINSICS.reflect
+				.members(value)
+				.every(
+					(key) =>
+						key === 'width' ||
+						key === 'height' ||
+						key === 'channels' ||
+						key === 'inverted' ||
+						key === 'samples',
+				)
+		) {
+			return false
+		}
+		const width = value['width']
+		const height = value['height']
+		const channels = value['channels']
+		const inverted = value['inverted']
+		const samples = value['samples']
+		return (
+			isSafeInteger(width) &&
+			width > 0 &&
+			isSafeInteger(height) &&
+			height > 0 &&
+			(channels === 1 || channels === 3 || channels === 4) &&
+			isBoolean(inverted) &&
+			isUint8Array(samples) &&
+			samples.buffer instanceof ArrayBuffer &&
+			samples.length === width * height * channels
+		)
+	})
 }
 
 /**
@@ -561,14 +622,42 @@ export function isInflateDecoderOptions(value: unknown): value is InflateDecoder
 }
 
 /**
- * Checks whether an unknown value satisfies the {@link PNGDecoderOptions} shape with no extra own keys.
+ * Checks whether an unknown value satisfies the {@link PNGRasterOptions} shape with no extra own keys.
  *
  * @param value - Value to inspect
- * @returns True if optional `checksum`, `strict`, and `limits` match their declared types; false otherwise
+ * @returns True if optional `strict` and `background` match their declared types; false otherwise
  *
  * @example
  * ```ts
- * isPNGDecoderOptions({ checksum: true, strict: false, limits: { side: 2048 } }) // true
+ * isPNGRasterOptions({ strict: false, background: [255, 255, 255] }) // true
+ * ```
+ */
+export function isPNGRasterOptions(value: unknown): value is PNGRasterOptions {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		if (
+			!INTRINSICS.reflect.members(value).every((key) => key === 'strict' || key === 'background')
+		) {
+			return false
+		}
+		const strict = value['strict']
+		const background = value['background']
+		return (
+			(strict === undefined || isBoolean(strict)) &&
+			(background === undefined || isRGBColor(background))
+		)
+	})
+}
+
+/**
+ * Checks whether an unknown value satisfies the {@link PNGDecoderOptions} shape with no extra own keys.
+ *
+ * @param value - Value to inspect
+ * @returns True if optional `checksum`, `strict`, `background`, and `limits` match their declared types; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPNGDecoderOptions({ checksum: true, strict: false, background: [255, 255, 255], limits: { side: 2048 } }) // true
  * ```
  */
 export function isPNGDecoderOptions(value: unknown): value is PNGDecoderOptions {
@@ -577,16 +666,21 @@ export function isPNGDecoderOptions(value: unknown): value is PNGDecoderOptions 
 		if (
 			!INTRINSICS.reflect
 				.members(value)
-				.every((key) => key === 'checksum' || key === 'strict' || key === 'limits')
+				.every(
+					(key) =>
+						key === 'checksum' || key === 'strict' || key === 'background' || key === 'limits',
+				)
 		) {
 			return false
 		}
 		const checksum = value['checksum']
 		const strict = value['strict']
+		const background = value['background']
 		const limits = value['limits']
 		return (
 			(checksum === undefined || isBoolean(checksum)) &&
 			(strict === undefined || isBoolean(strict)) &&
+			(background === undefined || isRGBColor(background)) &&
 			(limits === undefined || isImageLimits(limits))
 		)
 	})

@@ -265,6 +265,7 @@ await new GuideCommand({
 			const jpegDecoder = createJPEGDecoder(jpegBytes, { complete: false })
 			expect(jpegDecoder.header().width).toBe(8)
 			expect(jpegDecoder.decode().samples.length).toBe(192)
+			expect(jpegDecoder.raster().channels).toBe(1)
 
 			const multi = createRasterDecoder(png)
 			expect(multi.format()).toBe('png')

@@ -23,7 +23,7 @@ import { ImageError } from './errors.js'
 import { detectImageFormat, readImageDimensions } from './helpers.js'
 import { JPEGDecoder } from './JPEGDecoder.js'
 import { PNGDecoder } from './PNGDecoder.js'
-import { isJPEGColorFallback } from './validators.js'
+import { isJPEGColorFallback, isRGBColor } from './validators.js'
 
 /**
  * Inspects and decodes multi-format image byte streams in pure TypeScript without shadowing browser `ImageDecoder`.
@@ -56,6 +56,7 @@ export class RasterDecoder implements RasterDecoderInterface {
 				png: optionalGroupOption({
 					checksum: defaultOption(isBoolean, true),
 					strict: defaultOption(isBoolean, true),
+					background: optionalOption(isRGBColor),
 					limits: optionalGroupOption({
 						side: optionalOption(
 							(value: unknown): value is number => isSafeInteger(value) && value > 0,
@@ -142,6 +143,7 @@ export class RasterDecoder implements RasterDecoderInterface {
 				pickDefined({
 					checksum: this.#png?.checksum,
 					strict: this.#png?.strict,
+					background: this.#png?.background,
 					limits,
 				}),
 			).decode()

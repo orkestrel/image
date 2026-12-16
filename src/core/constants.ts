@@ -73,6 +73,28 @@ export const CRC32_TABLE: readonly number[] = Object.freeze(
 )
 
 /**
+ * Holds the precomputed 1024-entry slicing-by-4 IEEE 802.3 CRC-32 lookup table used by PNG framing.
+ *
+ * @example
+ * ```ts
+ * CRC32_TABLES.length // 1024
+ * ```
+ */
+export const CRC32_TABLES: readonly number[] = Object.freeze(
+	Array.from({ length: 1024 }, (_, index) => {
+		const slice = index >>> 8
+		const entry = index & 0xff
+		if (slice === 0) return CRC32_TABLE[entry] ?? 0
+		const c0 = CRC32_TABLE[entry] ?? 0
+		const c1 = ((c0 >>> 8) ^ (CRC32_TABLE[c0 & 0xff] ?? 0)) >>> 0
+		if (slice === 1) return c1
+		const c2 = ((c1 >>> 8) ^ (CRC32_TABLE[c1 & 0xff] ?? 0)) >>> 0
+		if (slice === 2) return c2
+		return ((c2 >>> 8) ^ (CRC32_TABLE[c2 & 0xff] ?? 0)) >>> 0
+	}),
+)
+
+/**
  * Holds the prime modulus `65521` used by the RFC 1950 Adler-32 checksum.
  *
  * @example

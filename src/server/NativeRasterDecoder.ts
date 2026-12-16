@@ -25,6 +25,7 @@ import {
 	detectImageFormat,
 	ImageError,
 	isJPEGColorFallback,
+	isRGBColor,
 	JPEGDecoder,
 	readImageDimensions,
 } from '@src/core'
@@ -61,6 +62,7 @@ export class NativeRasterDecoder implements NativeRasterDecoderInterface {
 				png: optionalGroupOption({
 					checksum: defaultOption(isBoolean, true),
 					strict: defaultOption(isBoolean, true),
+					background: optionalOption(isRGBColor),
 					limits: optionalGroupOption({
 						side: optionalOption(
 							(value: unknown): value is number => isSafeInteger(value) && value > 0,
@@ -147,6 +149,7 @@ export class NativeRasterDecoder implements NativeRasterDecoderInterface {
 				pickDefined({
 					checksum: this.#png?.checksum,
 					strict: this.#png?.strict,
+					background: this.#png?.background,
 					limits,
 				}),
 			).decode()

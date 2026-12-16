@@ -6,6 +6,7 @@ import type {
 	JPEGDecoderOptions,
 	JPEGFrame,
 	JPEGHuffman,
+	JPEGRaster,
 	JPEGScan,
 	JPEGTables,
 	Raster,
@@ -118,11 +119,7 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		const height = frame.height
 		const compCount = frame.components.length
 		const samples = new Uint8Array(width * height * 3)
-		const rowScratch = frame.components.map((component) => {
-			const horizontal = frame.horizontal / component.horizontal
-			const scaledWidth = Math.floor((width + horizontal - 1) / horizontal) * horizontal
-			return new Uint8Array(Math.max(width, scaledWidth))
-		})
+		const [rowScratch, compHoriz, compVert, compSrcWidth] = this.#prepareUpsample(frame)
 		const namedRGB =
 			compCount === 3 &&
 			frame.components.every((component, index) => component.id === JPEG_TAGS.rgb[index])
@@ -143,47 +140,9 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		const scratch1 = rowScratch[1] ?? scratch0
 		const scratch2 = rowScratch[2] ?? scratch0
 		const scratch3 = rowScratch[3] ?? scratch0
-		const compHoriz = frame.components.map((component) => frame.horizontal / component.horizontal)
-		const compVert = frame.components.map((component) => frame.vertical / component.vertical)
-		const compSrcWidth = compHoriz.map((horizontal) =>
-			Math.floor((width + horizontal - 1) / horizontal),
-		)
 
 		for (let row = 0; row < height; row += 1) {
-			for (let c = 0; c < compCount; c += 1) {
-				const component = frame.components[c]
-				const plane = planes[c]
-				const scratch = rowScratch[c]
-				if (component === undefined || plane === undefined || scratch === undefined) continue
-				const horizontal = compHoriz[c] ?? 1
-				const vertical = compVert[c] ?? 1
-				const srcWidth = compSrcWidth[c] ?? width
-				const compHeight = component.height
-				const compStride = component.stride
-				if (horizontal === 1 && vertical === 1) {
-					const near = row < compHeight ? row : compHeight - 1
-					const nearOffset = near * compStride
-					scratch.set(plane.subarray(nearOffset, nearOffset + srcWidth), 0)
-				} else {
-					const half = vertical >> 1
-					const pos = half + row
-					const wraps = Math.floor(pos / vertical)
-					const later = wraps < compHeight ? wraps : compHeight - 1
-					const earlier = wraps <= 1 ? 0 : wraps - 1 < compHeight ? wraps - 1 : compHeight - 1
-					const laterFirst = pos % vertical >= half
-					const near = laterFirst ? later : earlier
-					const far = laterFirst ? earlier : later
-					this.#resampleChromaInto(
-						plane,
-						near * compStride,
-						far * compStride,
-						srcWidth,
-						horizontal,
-						vertical,
-						scratch,
-					)
-				}
-			}
+			this.#upsampleRow(frame, planes, rowScratch, compHoriz, compVert, compSrcWidth, row)
 			const dstRow = row * width * 3
 			if (compCount === 1) {
 				for (let x = 0; x < width; x += 1) {
@@ -247,6 +206,167 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 			}
 		}
 		return { width, height, samples }
+	}
+
+	/**
+	 * Decodes upsampled component samples without blending four-channel CMYK into RGB.
+	 *
+	 * @returns Decoded {@link JPEGRaster}
+	 */
+	raster(): JPEGRaster {
+		const bytes = this.#bytes
+		const [frame, tables, offset] = this.#parseHeader(bytes, true)
+		const [planes, finalTables] = this.#decodePlanes(bytes, frame, tables, offset)
+		const width = frame.width
+		const height = frame.height
+		const compCount = frame.components.length
+		const channels: 1 | 3 | 4 = compCount === 1 ? 1 : compCount === 3 ? 3 : 4
+		const inverted = compCount === 4 && (finalTables.transform === 0 || finalTables.transform === 2)
+		const samples = new Uint8Array(width * height * channels)
+		const [rowScratch, compHoriz, compVert, compSrcWidth] = this.#prepareUpsample(frame)
+		const namedRGB =
+			compCount === 3 &&
+			frame.components.every((component, index) => component.id === JPEG_TAGS.rgb[index])
+		const isRGB =
+			compCount === 3 && (namedRGB || (finalTables.transform === 0 && !finalTables.jfif))
+		const isYCCK = compCount === 4 && finalTables.transform === 2
+		const ycbcrRed = JPEG_YCBCR.red
+		const ycbcrGreen = JPEG_YCBCR.green
+		const ycbcrBlue = JPEG_YCBCR.blue
+		const ycbcrMixed = JPEG_YCBCR.mixed
+
+		const emptyScratch = new Uint8Array(0)
+		const scratch0 = rowScratch[0] ?? emptyScratch
+		const scratch1 = rowScratch[1] ?? scratch0
+		const scratch2 = rowScratch[2] ?? scratch0
+		const scratch3 = rowScratch[3] ?? scratch0
+
+		for (let row = 0; row < height; row += 1) {
+			this.#upsampleRow(frame, planes, rowScratch, compHoriz, compVert, compSrcWidth, row)
+			if (channels === 1) {
+				samples.set(scratch0.subarray(0, width), row * width)
+			} else if (channels === 4) {
+				const dstRow = row * width * 4
+				if (isYCCK) {
+					for (let x = 0; x < width; x += 1) {
+						const y = ((scratch0[x] ?? 0) << 20) + 524_288
+						const cb = (scratch1[x] ?? 0) - 128
+						const cr = (scratch2[x] ?? 0) - 128
+						const rr = (y + cr * ycbcrRed) >> 20
+						const gg = (y - cr * ycbcrGreen + ((cb * -ycbcrMixed) & 0xffff_0000)) >> 20
+						const bb = (y + cb * ycbcrBlue) >> 20
+						const rClamped = rr < 0 ? 0 : rr > 255 ? 255 : rr
+						const gClamped = gg < 0 ? 0 : gg > 255 ? 255 : gg
+						const bClamped = bb < 0 ? 0 : bb > 255 ? 255 : bb
+						const dst = dstRow + x * 4
+						samples[dst] = 255 - rClamped
+						samples[dst + 1] = 255 - gClamped
+						samples[dst + 2] = 255 - bClamped
+						samples[dst + 3] = scratch3[x] ?? 0
+					}
+				} else {
+					for (let x = 0; x < width; x += 1) {
+						const dst = dstRow + x * 4
+						samples[dst] = scratch0[x] ?? 0
+						samples[dst + 1] = scratch1[x] ?? 0
+						samples[dst + 2] = scratch2[x] ?? 0
+						samples[dst + 3] = scratch3[x] ?? 0
+					}
+				}
+			} else if (isRGB) {
+				const dstRow = row * width * 3
+				for (let x = 0; x < width; x += 1) {
+					const dst = dstRow + x * 3
+					samples[dst] = scratch0[x] ?? 0
+					samples[dst + 1] = scratch1[x] ?? 0
+					samples[dst + 2] = scratch2[x] ?? 0
+				}
+			} else {
+				const dstRow = row * width * 3
+				for (let x = 0; x < width; x += 1) {
+					const y = ((scratch0[x] ?? 0) << 20) + 524_288
+					const cb = (scratch1[x] ?? 0) - 128
+					const cr = (scratch2[x] ?? 0) - 128
+					const rr = (y + cr * ycbcrRed) >> 20
+					const gg = (y - cr * ycbcrGreen + ((cb * -ycbcrMixed) & 0xffff_0000)) >> 20
+					const bb = (y + cb * ycbcrBlue) >> 20
+					const dst = dstRow + x * 3
+					samples[dst] = rr < 0 ? 0 : rr > 255 ? 255 : rr
+					samples[dst + 1] = gg < 0 ? 0 : gg > 255 ? 255 : gg
+					samples[dst + 2] = bb < 0 ? 0 : bb > 255 ? 255 : bb
+				}
+			}
+		}
+		return { width, height, channels, inverted, samples }
+	}
+
+	#prepareUpsample(
+		frame: JPEGFrame,
+	): readonly [
+		rowScratch: readonly Uint8Array[],
+		compHoriz: readonly number[],
+		compVert: readonly number[],
+		compSrcWidth: readonly number[],
+	] {
+		const width = frame.width
+		const rowScratch = frame.components.map((component) => {
+			const horizontal = frame.horizontal / component.horizontal
+			const scaledWidth = Math.floor((width + horizontal - 1) / horizontal) * horizontal
+			return new Uint8Array(Math.max(width, scaledWidth))
+		})
+		const compHoriz = frame.components.map((component) => frame.horizontal / component.horizontal)
+		const compVert = frame.components.map((component) => frame.vertical / component.vertical)
+		const compSrcWidth = compHoriz.map((horizontal) =>
+			Math.floor((width + horizontal - 1) / horizontal),
+		)
+		return [rowScratch, compHoriz, compVert, compSrcWidth]
+	}
+
+	#upsampleRow(
+		frame: JPEGFrame,
+		planes: readonly Uint8Array[],
+		rowScratch: readonly Uint8Array[],
+		compHoriz: readonly number[],
+		compVert: readonly number[],
+		compSrcWidth: readonly number[],
+		row: number,
+	): void {
+		const compCount = frame.components.length
+		const width = frame.width
+		for (let c = 0; c < compCount; c += 1) {
+			const component = frame.components[c]
+			const plane = planes[c]
+			const scratch = rowScratch[c]
+			if (component === undefined || plane === undefined || scratch === undefined) continue
+			const horizontal = compHoriz[c] ?? 1
+			const vertical = compVert[c] ?? 1
+			const srcWidth = compSrcWidth[c] ?? width
+			const compHeight = component.height
+			const compStride = component.stride
+			if (horizontal === 1 && vertical === 1) {
+				const near = row < compHeight ? row : compHeight - 1
+				const nearOffset = near * compStride
+				scratch.set(plane.subarray(nearOffset, nearOffset + srcWidth), 0)
+			} else {
+				const half = vertical >> 1
+				const pos = half + row
+				const wraps = Math.floor(pos / vertical)
+				const later = wraps < compHeight ? wraps : compHeight - 1
+				const earlier = wraps <= 1 ? 0 : wraps - 1 < compHeight ? wraps - 1 : compHeight - 1
+				const laterFirst = pos % vertical >= half
+				const near = laterFirst ? later : earlier
+				const far = laterFirst ? earlier : later
+				this.#resampleChromaInto(
+					plane,
+					near * compStride,
+					far * compStride,
+					srcWidth,
+					horizontal,
+					vertical,
+					scratch,
+				)
+			}
+		}
 	}
 
 	static #buildInverseZigzag(): Uint8Array {
@@ -667,6 +787,7 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 		bytes: Uint8Array,
 		offset: number,
 		progressive: boolean,
+		useComponentChannels = false,
 	): readonly [frame: JPEGFrame, offset: number] {
 		const [length, measured] = this.#readWord(bytes, offset)
 		const [precision, sized] = this.#readByte(bytes, measured)
@@ -732,12 +853,14 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 			rows: rows * component.vertical * 8,
 		}))
 		const rgbBytes = width * height * 3
+		const sampleBytes = width * height * (useComponentChannels ? count : 3)
 		const coeffBytes = components.reduce(
 			(total, component) => total + component.stride * component.rows * 2,
 			0,
 		)
 		const exceedsCeiling =
 			!Number.isSafeInteger(rgbBytes) ||
+			!Number.isSafeInteger(sampleBytes) ||
 			!Number.isSafeInteger(coeffBytes) ||
 			width * height > JPEG_SAMPLE_LIMIT ||
 			count * width * height > JPEG_SAMPLE_LIMIT ||
@@ -758,18 +881,24 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 					(width > this.#limits.side || height > this.#limits.side)) ||
 				(this.#limits.pixels !== undefined && width * height > this.#limits.pixels) ||
 				(this.#limits.bytes !== undefined &&
-					(rgbBytes > this.#limits.bytes || coeffBytes > this.#limits.bytes * 2))
+					(sampleBytes > this.#limits.bytes || coeffBytes > this.#limits.bytes * 2))
 			) {
 				throw new ImageError(
 					`JPEG dimensions ${width}x${height} exceed the configured ImageLimits budget.`,
-					{ code: 'LIMIT', context: { width, height, rgbBytes, coeffBytes, limits: this.#limits } },
+					{
+						code: 'LIMIT',
+						context: { width, height, sampleBytes, coeffBytes, limits: this.#limits },
+					},
 				)
 			}
 		}
 		return [{ width, height, progressive, components, horizontal, vertical, columns, rows }, end]
 	}
 
-	#parseHeader(bytes: Uint8Array): readonly [frame: JPEGFrame, tables: JPEGTables, offset: number] {
+	#parseHeader(
+		bytes: Uint8Array,
+		useComponentChannels = false,
+	): readonly [frame: JPEGFrame, tables: JPEGTables, offset: number] {
 		const [first, opened] = this.#readMarker(bytes, 0, undefined)
 		if (first !== JPEG_MARKERS.start) {
 			throw new ImageError('JPEG stream opens with no start-of-image marker.', {
@@ -808,7 +937,12 @@ export class JPEGDecoder implements JPEGDecoderInterface {
 				context: { offset },
 			})
 		}
-		const [frame, end] = this.#readFrame(bytes, offset, marker === JPEG_MARKERS.progressive)
+		const [frame, end] = this.#readFrame(
+			bytes,
+			offset,
+			marker === JPEG_MARKERS.progressive,
+			useComponentChannels,
+		)
 		return [frame, tables, end]
 	}
 

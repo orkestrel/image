@@ -7,6 +7,7 @@ import type {
 	PNGFilter,
 	PNGHeader,
 	Raster,
+	RGBColor,
 } from '@src/core'
 
 /**
@@ -36,13 +37,16 @@ export interface NativeDeflateOptions {
 }
 
 /**
- * Configures a {@link NativePNGDecoder} with checksum verification, strict framing, and allocation limits.
+ * Configures a {@link NativePNGDecoder} with checksum verification, strict framing, background compositing, and allocation limits.
  *
  * @remarks
  * `checksum` defaults to `true` and verifies chunk CRC-32 and zlib Adler-32 checksums. `strict`
  * defaults to `true` and enforces W3C chunk ordering, consecutive `IDAT` chunks, exact `IEND` at
  * EOF, and standard zlib framing; `false` admits Apple `CgBI` raw-deflate streams and `stb_image`
- * variants.
+ * variants. When `background` is supplied, transparent alpha and `tRNS` pixels composite over
+ * `background` using straight-alpha blending; Apple `CgBI` streams typically store premultiplied
+ * alpha, so `background` on `CgBI` streams blends raw channel values without unpremultiplying or
+ * swapping BGR channels.
  *
  * @example
  * ```ts
@@ -54,6 +58,8 @@ export interface NativePNGDecoderOptions {
 	readonly checksum?: boolean
 	/** Enforces strict W3C PNG framing when `true`; admits `stb_image`-compatible variants when `false`. Default: `true`. */
 	readonly strict?: boolean
+	/** Holds the RGB background color used to composite transparent pixels. */
+	readonly background?: RGBColor
 	/** Holds optional allocation caps checked before inflating or decoding pixels. */
 	readonly limits?: ImageLimits
 }

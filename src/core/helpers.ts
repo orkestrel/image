@@ -1,4 +1,5 @@
 import type {
+	CRC32Handler,
 	ImageDimensions,
 	ImageFormat,
 	ImageLimits,
@@ -11,14 +12,16 @@ import type {
 	PNGFile,
 	PNGFilter,
 	PNGHeader,
+	PNGRasterOptions,
 	Raster,
 	RasterComposeOptions,
 	ResampleKernel,
+	RGBColor,
 } from './types.js'
 import { encodeHex } from '@orkestrel/codec'
-import { isSafeInteger, isUint8Array } from '@orkestrel/contract'
+import { isFunction, isSafeInteger, isUint8Array } from '@orkestrel/contract'
 import {
-	CRC32_TABLE,
+	CRC32_TABLES,
 	GIF87A_SIGNATURE,
 	GIF89A_SIGNATURE,
 	IMAGE_MIMES,
@@ -28,6 +31,7 @@ import {
 	JPEG_MARKERS,
 	JPEG_SAMPLE_LIMIT,
 	JPEG_SIGNATURE,
+	PNG_ADAM7,
 	PNG_CHANNELS,
 	PNG_DEPTH_SCALES,
 	PNG_DIMENSION_LIMIT,
@@ -45,9 +49,13 @@ import {
 	isImageLimits,
 	isImageRegion,
 	isPNGDecoderOptions,
+	isPNGFile,
 	isPNGFilter,
+	isPNGHeader,
+	isPNGRasterOptions,
 	isRaster,
 	isRasterComposeOptions,
+	isRGBColor,
 } from './validators.js'
 
 /**
@@ -689,28 +697,37 @@ export function readImageDimensions(bytes: Uint8Array, limits?: ImageLimits): Im
  * ```
  */
 export function computeCRC32(bytes: Uint8Array, seed = 0): number {
-	const table0 = CRC32_TABLE
+	const tables = CRC32_TABLES
 	const len = bytes.length
 	const initial = (seed ^ 0xffff_ffff) >>> 0
 	if (len < 128) {
 		let crc = initial
 		for (let index = 0; index < len; index += 1) {
-			crc = ((table0[(crc ^ (bytes[index] ?? 0)) & 0xff] ?? 0) ^ (crc >>> 8)) >>> 0
+			crc = ((tables[(crc ^ (bytes[index] ?? 0)) & 0xff] ?? 0) ^ (crc >>> 8)) >>> 0
 		}
 		return (crc ^ 0xffff_ffff) >>> 0
 	}
-	const tables = new Uint32Array(1024)
-	for (let i = 0; i < 256; i += 1) {
-		const c0 = table0[i] ?? 0
-		const c1 = ((c0 >>> 8) ^ (table0[c0 & 0xff] ?? 0)) >>> 0
-		const c2 = ((c1 >>> 8) ^ (table0[c1 & 0xff] ?? 0)) >>> 0
-		const c3 = ((c2 >>> 8) ^ (table0[c2 & 0xff] ?? 0)) >>> 0
-		tables[i] = c0
-		tables[256 + i] = c1
-		tables[512 + i] = c2
-		tables[768 + i] = c3
-	}
 	const mainEnd = len & ~3
+	if (len >= 1024) {
+		const local = new Uint32Array(1024)
+		for (let i = 0; i < 1024; i += 1) local[i] = tables[i] ?? 0
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+		let crc = initial
+		for (let index = 0; index < mainEnd; index += 4) {
+			const c = (crc ^ view.getUint32(index, true)) >>> 0
+			crc =
+				((local[768 + (c & 0xff)] ?? 0) ^
+					(local[512 + ((c >>> 8) & 0xff)] ?? 0) ^
+					(local[256 + ((c >>> 16) & 0xff)] ?? 0) ^
+					(local[c >>> 24] ?? 0)) >>>
+				0
+		}
+		let finalCrc = crc
+		for (let index = mainEnd; index < len; index += 1) {
+			finalCrc = ((local[(finalCrc ^ (bytes[index] ?? 0)) & 0xff] ?? 0) ^ (finalCrc >>> 8)) >>> 0
+		}
+		return (finalCrc ^ 0xffff_ffff) >>> 0
+	}
 	let crc = initial
 	for (let index = 0; index < mainEnd; index += 4) {
 		const c =
@@ -767,6 +784,7 @@ export function computeAdler32(bytes: Uint8Array): number {
  *
  * @param tag - Four-character ASCII chunk identifier
  * @param body - Chunk body bytes
+ * @param crc - Optional CRC-32 calculator over chunk tag and body bytes. Default: `computeCRC32`
  * @returns Complete framed PNG chunk bytes
  *
  * @example
@@ -774,7 +792,14 @@ export function computeAdler32(bytes: Uint8Array): number {
  * buildPNGChunk('IEND', new Uint8Array(0)).length // 12
  * ```
  */
-export function buildPNGChunk(tag: string, body: Uint8Array): Uint8Array<ArrayBuffer> {
+export function buildPNGChunk(
+	tag: string,
+	body: Uint8Array,
+	crc: CRC32Handler = computeCRC32,
+): Uint8Array<ArrayBuffer> {
+	if (!isFunction(crc)) {
+		throw new ImageError('buildPNGChunk crc handler must be a function.', { code: 'ARGUMENT' })
+	}
 	if (tag.length !== 4) {
 		throw new ImageError(`PNG chunk tag must be 4 ASCII characters; received "${tag}".`, {
 			code: 'ARGUMENT',
@@ -795,8 +820,8 @@ export function buildPNGChunk(tag: string, body: Uint8Array): Uint8Array<ArrayBu
 		chunk[4 + index] = code
 	}
 	chunk.set(body, 8)
-	const crc = computeCRC32(chunk.subarray(4, 8 + body.length))
-	view.setUint32(8 + body.length, crc, false)
+	const checksum = crc(chunk.subarray(4, 8 + body.length)) >>> 0
+	view.setUint32(8 + body.length, checksum, false)
 	return chunk
 }
 
@@ -804,6 +829,7 @@ export function buildPNGChunk(tag: string, body: Uint8Array): Uint8Array<ArrayBu
  * Walks every chunk of a PNG byte sequence, verifying framing, CRC-32 checksums, and `IEND` termination.
  *
  * @param bytes - PNG file bytes
+ * @param crc - Optional CRC-32 calculator over chunk tag and body bytes. Default: `computeCRC32`
  * @returns Ordered list of verified {@link PNGChunk} records
  *
  * @example
@@ -811,7 +837,13 @@ export function buildPNGChunk(tag: string, body: Uint8Array): Uint8Array<ArrayBu
  * const chunks = scanPNGChunks(pngBytes)
  * ```
  */
-export function scanPNGChunks(bytes: Uint8Array): readonly PNGChunk[] {
+export function scanPNGChunks(
+	bytes: Uint8Array,
+	crc: CRC32Handler = computeCRC32,
+): readonly PNGChunk[] {
+	if (!isFunction(crc)) {
+		throw new ImageError('scanPNGChunks crc handler must be a function.', { code: 'ARGUMENT' })
+	}
 	if (!matchesPNG(bytes)) {
 		throw new ImageError(
 			`The input does not open with the PNG file signature (found 0x${encodeHex(bytes.subarray(0, 8))}).`,
@@ -849,7 +881,7 @@ export function scanPNGChunks(bytes: Uint8Array): readonly PNGChunk[] {
 			)
 		}
 		const expected = view.getUint32(offset + 8 + length, false)
-		const actual = computeCRC32(bytes.subarray(offset + 4, offset + 8 + length))
+		const actual = crc(bytes.subarray(offset + 4, offset + 8 + length)) >>> 0
 		if (actual !== expected) {
 			throw new ImageError(
 				`PNG chunk "${tag}" CRC-32 mismatch: expected 0x${expected.toString(16)}, computed 0x${actual.toString(16)}.`,
@@ -881,7 +913,7 @@ export function scanPNGChunks(bytes: Uint8Array): readonly PNGChunk[] {
 }
 
 /**
- * Parses a PNG byte sequence into its header, RGB palette, joined `IDAT` stream, and zlib wrap flag.
+ * Parses a PNG byte sequence into its header, RGB palette, optional `tRNS` transparency bytes, joined `IDAT` stream, and zlib wrap flag.
  *
  * @remarks
  * When `options.checksum` is `true` (default), verifies chunk CRC-32 values. When `options.strict`
@@ -890,7 +922,8 @@ export function scanPNGChunks(bytes: Uint8Array): readonly PNGChunk[] {
  * `IDAT` chunks, multi-`PLTE` overlays, and bare `IEND`.
  *
  * @param bytes - PNG file bytes
- * @param options - Optional checksum, strictness, and header limit settings
+ * @param options - Optional checksum, strictness, background, and header limit settings
+ * @param crc - Optional CRC-32 calculator over chunk tag and body bytes. Default: `computeCRC32`
  * @returns Parsed {@link PNGFile}
  *
  * @example
@@ -898,7 +931,11 @@ export function scanPNGChunks(bytes: Uint8Array): readonly PNGChunk[] {
  * const file = readPNGFile(pngBytes, { checksum: false, strict: false })
  * ```
  */
-export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNGFile {
+export function readPNGFile(
+	bytes: Uint8Array,
+	options?: PNGDecoderOptions,
+	crc: CRC32Handler = computeCRC32,
+): PNGFile {
 	if (!isUint8Array(bytes)) {
 		throw new ImageError('readPNGFile requires a Uint8Array input.', { code: 'ARGUMENT' })
 	}
@@ -906,6 +943,9 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 		throw new ImageError('readPNGFile options must satisfy PNGDecoderOptions.', {
 			code: 'ARGUMENT',
 		})
+	}
+	if (!isFunction(crc)) {
+		throw new ImageError('readPNGFile crc handler must be a function.', { code: 'ARGUMENT' })
 	}
 	const checksum = options?.checksum ?? true
 	const strict = options?.strict ?? true
@@ -951,13 +991,13 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 					context: { offset, length: bytes.length },
 				})
 			}
-			const crc = hasCrc ? view.getUint32(bodyStart + length, false) : 0
+			const expectedCrc = hasCrc ? view.getUint32(bodyStart + length, false) : 0
 			if (checksum) {
-				const actual = computeCRC32(bytes.subarray(offset + 4, bodyStart + length))
-				if (actual !== crc) {
+				const actual = crc(bytes.subarray(offset + 4, bodyStart + length)) >>> 0
+				if (actual !== expectedCrc) {
 					throw new ImageError(
-						`PNG chunk "IEND" CRC-32 mismatch: expected 0x${crc.toString(16)}, computed 0x${actual.toString(16)}.`,
-						{ code: 'FORMAT', context: { tag, offset, expected: crc, actual } },
+						`PNG chunk "IEND" CRC-32 mismatch: expected 0x${expectedCrc.toString(16)}, computed 0x${actual.toString(16)}.`,
+						{ code: 'FORMAT', context: { tag, offset, expected: expectedCrc, actual } },
 					)
 				}
 			}
@@ -967,7 +1007,7 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 					{ code: 'FORMAT', context: { offset: offset + 12 + length, length: bytes.length } },
 				)
 			}
-			chunks.push({ tag, offset: bodyStart, length, crc })
+			chunks.push({ tag, offset: bodyStart, length, crc: expectedCrc })
 			break
 		}
 		if (length > 0x7fff_ffff || offset + 12 + length > bytes.length) {
@@ -976,17 +1016,17 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 				{ code: 'FORMAT', context: { tag, offset, length } },
 			)
 		}
-		const crc = view.getUint32(bodyStart + length, false)
+		const expectedCrc = view.getUint32(bodyStart + length, false)
 		if (checksum) {
-			const actual = computeCRC32(bytes.subarray(offset + 4, bodyStart + length))
-			if (actual !== crc) {
+			const actual = crc(bytes.subarray(offset + 4, bodyStart + length)) >>> 0
+			if (actual !== expectedCrc) {
 				throw new ImageError(
-					`PNG chunk "${tag}" CRC-32 mismatch: expected 0x${crc.toString(16)}, computed 0x${actual.toString(16)}.`,
-					{ code: 'FORMAT', context: { tag, offset, expected: crc, actual } },
+					`PNG chunk "${tag}" CRC-32 mismatch: expected 0x${expectedCrc.toString(16)}, computed 0x${actual.toString(16)}.`,
+					{ code: 'FORMAT', context: { tag, offset, expected: expectedCrc, actual } },
 				)
 			}
 		}
-		chunks.push({ tag, offset: bodyStart, length, crc })
+		chunks.push({ tag, offset: bodyStart, length, crc: expectedCrc })
 		offset += 12 + length
 	}
 	if (chunks.at(-1)?.tag !== 'IEND') {
@@ -1105,6 +1145,11 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 			}
 		}
 	}
+	const trnsChunk = ordered.findLast((chunk) => chunk.tag === 'tRNS')
+	const transparency =
+		trnsChunk !== undefined
+			? new Uint8Array(bytes.subarray(trnsChunk.offset, trnsChunk.offset + trnsChunk.length))
+			: undefined
 	if (limits?.bytes !== undefined && streamLength > limits.bytes) {
 		throw new ImageError(
 			`PNG IDAT stream (${streamLength} bytes) exceeds limits.bytes (${limits.bytes}).`,
@@ -1120,6 +1165,7 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 				bytes.subarray(singlePart.offset, singlePart.offset + singlePart.length),
 			),
 			wrapped: !hasCgBI,
+			...(transparency !== undefined ? { transparency } : {}),
 		}
 	}
 	const stream = new Uint8Array(streamLength)
@@ -1131,7 +1177,13 @@ export function readPNGFile(bytes: Uint8Array, options?: PNGDecoderOptions): PNG
 			written += part.length
 		}
 	}
-	return { header, palette, stream, wrapped: !hasCgBI }
+	return {
+		header,
+		palette,
+		stream,
+		wrapped: !hasCgBI,
+		...(transparency !== undefined ? { transparency } : {}),
+	}
 }
 
 /**
@@ -1437,13 +1489,59 @@ export function readPNGSample(
 }
 
 /**
+ * Computes the expected total inflated scanline byte length for a parsed PNG `IHDR` header.
+ *
+ * @param header - Parsed {@link PNGHeader}
+ * @returns Total inflated scanline bytes across all non-interlaced or Adam7 passes
+ *
+ * @example
+ * ```ts
+ * computePNGScanlineBytes({ width: 2, height: 1, depth: 8, color: 2, interlaced: false }) // 7
+ * ```
+ */
+export function computePNGScanlineBytes(header: PNGHeader): number {
+	if (!isPNGHeader(header)) {
+		throw new ImageError('computePNGScanlineBytes requires a valid PNGHeader.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const { width, height, depth, color, interlaced } = header
+	const channels = PNG_CHANNELS[color] ?? 1
+	if (!interlaced) {
+		const stride = Math.ceil((channels * width * depth) / 8)
+		return (stride + 1) * height
+	}
+	let total = 0
+	for (let pass = 0; pass < PNG_ADAM7.length; pass += 1) {
+		const entry = PNG_ADAM7[pass]
+		if (entry === undefined) continue
+		const [left, top, across, down] = entry
+		const columns = Math.floor((width - left + across - 1) / across)
+		const rows = Math.floor((height - top + down - 1) / down)
+		if (columns > 0 && rows > 0) {
+			const stride = Math.ceil((channels * columns * depth) / 8)
+			total += (stride + 1) * rows
+		}
+	}
+	return total
+}
+
+/**
  * Converts unfiltered PNG scanlines of an image or interlace pass into interleaved RGB24 samples.
+ *
+ * @remarks
+ * When `background` is omitted, alpha channels and `tRNS` transparency are dropped untouched.
+ * When `background` is supplied, RGBA (`6`), GA (`4`), palette `tRNS` (`3`), and raw key `tRNS`
+ * (`0`, `2` compared at original sample depth before scaling) composite over `background` using
+ * straight-alpha integer blending. Apple `CgBI` streams typically store premultiplied alpha, so
+ * `background` on `CgBI` streams blends raw channel values without unpremultiplying or swapping BGR.
  *
  * @param rows - Unfiltered scanlines produced by {@link unfilterPNG}
  * @param columns - Pixel width of the pass or image
  * @param height - Row count of the pass or image
  * @param stride - Byte stride of each unfiltered row
- * @param file - Parsed {@link PNGFile} providing header metadata and palette bytes
+ * @param file - Parsed {@link PNGFile} providing header metadata, palette, and optional transparency bytes
+ * @param background - Optional RGB background color for straight-alpha and `tRNS` compositing
  * @returns Interleaved RGB24 sample bytes
  *
  * @example
@@ -1457,46 +1555,141 @@ export function readPNGPixels(
 	height: number,
 	stride: number,
 	file: PNGFile,
+	background?: RGBColor,
 ): Uint8Array<ArrayBuffer> {
+	if (background !== undefined && !isRGBColor(background)) {
+		throw new ImageError('Background color must be a valid RGBColor triple.', { code: 'ARGUMENT' })
+	}
 	const { depth, color } = file.header
 	const rowBytes = columns * 3
 	const pixels = new Uint8Array(rowBytes * height)
-	if (depth === 8) {
-		if (color === 2) {
-			if (stride === rowBytes) {
-				pixels.set(rows.subarray(0, pixels.length))
-			} else {
+	if (background === undefined) {
+		if (depth === 8) {
+			if (color === 2) {
+				if (stride === rowBytes) {
+					pixels.set(rows.subarray(0, pixels.length))
+				} else {
+					for (let y = 0; y < height; y += 1) {
+						const src = y * stride
+						pixels.set(rows.subarray(src, src + rowBytes), y * rowBytes)
+					}
+				}
+				return pixels
+			}
+			if (color === 6) {
 				for (let y = 0; y < height; y += 1) {
-					const src = y * stride
-					pixels.set(rows.subarray(src, src + rowBytes), y * rowBytes)
+					let src = y * stride
+					let dst = y * rowBytes
+					for (let x = 0; x < columns; x += 1) {
+						pixels[dst] = rows[src] ?? 0
+						pixels[dst + 1] = rows[src + 1] ?? 0
+						pixels[dst + 2] = rows[src + 2] ?? 0
+						src += 4
+						dst += 3
+					}
+				}
+				return pixels
+			}
+			if (color === 0) {
+				for (let y = 0; y < height; y += 1) {
+					const srcRow = y * stride
+					const dstRow = y * rowBytes
+					for (let x = 0; x < columns; x += 1) {
+						const v = rows[srcRow + x] ?? 0
+						const dst = dstRow + x * 3
+						pixels[dst] = v
+						pixels[dst + 1] = v
+						pixels[dst + 2] = v
+					}
+				}
+				return pixels
+			}
+			if (color === 4) {
+				for (let y = 0; y < height; y += 1) {
+					const srcRow = y * stride
+					const dstRow = y * rowBytes
+					for (let x = 0; x < columns; x += 1) {
+						const v = rows[srcRow + x * 2] ?? 0
+						const dst = dstRow + x * 3
+						pixels[dst] = v
+						pixels[dst + 1] = v
+						pixels[dst + 2] = v
+					}
+				}
+				return pixels
+			}
+			if (color === 3) {
+				const palette = file.palette
+				for (let y = 0; y < height; y += 1) {
+					const srcRow = y * stride
+					const dstRow = y * rowBytes
+					for (let x = 0; x < columns; x += 1) {
+						const p = (rows[srcRow + x] ?? 0) * 3
+						const dst = dstRow + x * 3
+						pixels[dst] = palette[p] ?? 0
+						pixels[dst + 1] = palette[p + 1] ?? 0
+						pixels[dst + 2] = palette[p + 2] ?? 0
+					}
+				}
+				return pixels
+			}
+		}
+		const scale = depth < 8 && color === 0 ? (PNG_DEPTH_SCALES[depth] ?? 1) : 1
+		const step = PNG_CHANNELS[color] ?? 1
+		const palette = file.palette
+		for (let y = 0; y < height; y += 1) {
+			const start = y * stride
+			const dstRow = y * rowBytes
+			for (let column = 0; column < columns; column += 1) {
+				const dst = dstRow + column * 3
+				if (color === 3) {
+					const p = readPNGSample(rows, start, column, depth) * 3
+					pixels[dst] = palette[p] ?? 0
+					pixels[dst + 1] = palette[p + 1] ?? 0
+					pixels[dst + 2] = palette[p + 2] ?? 0
+				} else if (color === 0 || color === 4) {
+					const v = readPNGSample(rows, start, column * step, depth) * scale
+					pixels[dst] = v
+					pixels[dst + 1] = v
+					pixels[dst + 2] = v
+				} else {
+					const base = column * step
+					pixels[dst] = readPNGSample(rows, start, base, depth)
+					pixels[dst + 1] = readPNGSample(rows, start, base + 1, depth)
+					pixels[dst + 2] = readPNGSample(rows, start, base + 2, depth)
 				}
 			}
-			return pixels
 		}
+		return pixels
+	}
+	const [bgR, bgG, bgB] = background
+	const trns = file.transparency
+	if (depth === 8) {
 		if (color === 6) {
 			for (let y = 0; y < height; y += 1) {
 				let src = y * stride
 				let dst = y * rowBytes
 				for (let x = 0; x < columns; x += 1) {
-					pixels[dst] = rows[src] ?? 0
-					pixels[dst + 1] = rows[src + 1] ?? 0
-					pixels[dst + 2] = rows[src + 2] ?? 0
+					const alpha = rows[src + 3] ?? 255
+					if (alpha === 255) {
+						pixels[dst] = rows[src] ?? 0
+						pixels[dst + 1] = rows[src + 1] ?? 0
+						pixels[dst + 2] = rows[src + 2] ?? 0
+					} else if (alpha === 0) {
+						pixels[dst] = bgR
+						pixels[dst + 1] = bgG
+						pixels[dst + 2] = bgB
+					} else {
+						const inv = 255 - alpha
+						const pR = (rows[src] ?? 0) * alpha + bgR * inv + 128
+						const pG = (rows[src + 1] ?? 0) * alpha + bgG * inv + 128
+						const pB = (rows[src + 2] ?? 0) * alpha + bgB * inv + 128
+						pixels[dst] = (pR + (pR >> 8)) >> 8
+						pixels[dst + 1] = (pG + (pG >> 8)) >> 8
+						pixels[dst + 2] = (pB + (pB >> 8)) >> 8
+					}
 					src += 4
 					dst += 3
-				}
-			}
-			return pixels
-		}
-		if (color === 0) {
-			for (let y = 0; y < height; y += 1) {
-				const srcRow = y * stride
-				const dstRow = y * rowBytes
-				for (let x = 0; x < columns; x += 1) {
-					const v = rows[srcRow + x] ?? 0
-					const dst = dstRow + x * 3
-					pixels[dst] = v
-					pixels[dst + 1] = v
-					pixels[dst + 2] = v
 				}
 			}
 			return pixels
@@ -1507,10 +1700,25 @@ export function readPNGPixels(
 				const dstRow = y * rowBytes
 				for (let x = 0; x < columns; x += 1) {
 					const v = rows[srcRow + x * 2] ?? 0
+					const alpha = rows[srcRow + x * 2 + 1] ?? 255
 					const dst = dstRow + x * 3
-					pixels[dst] = v
-					pixels[dst + 1] = v
-					pixels[dst + 2] = v
+					if (alpha === 255) {
+						pixels[dst] = v
+						pixels[dst + 1] = v
+						pixels[dst + 2] = v
+					} else if (alpha === 0) {
+						pixels[dst] = bgR
+						pixels[dst + 1] = bgG
+						pixels[dst + 2] = bgB
+					} else {
+						const inv = 255 - alpha
+						const pR = v * alpha + bgR * inv + 128
+						const pG = v * alpha + bgG * inv + 128
+						const pB = v * alpha + bgB * inv + 128
+						pixels[dst] = (pR + (pR >> 8)) >> 8
+						pixels[dst + 1] = (pG + (pG >> 8)) >> 8
+						pixels[dst + 2] = (pB + (pB >> 8)) >> 8
+					}
 				}
 			}
 			return pixels
@@ -1521,11 +1729,76 @@ export function readPNGPixels(
 				const srcRow = y * stride
 				const dstRow = y * rowBytes
 				for (let x = 0; x < columns; x += 1) {
-					const p = (rows[srcRow + x] ?? 0) * 3
+					const idx = rows[srcRow + x] ?? 0
+					const p = idx * 3
+					const alpha = trns !== undefined && idx < trns.length ? (trns[idx] ?? 255) : 255
 					const dst = dstRow + x * 3
-					pixels[dst] = palette[p] ?? 0
-					pixels[dst + 1] = palette[p + 1] ?? 0
-					pixels[dst + 2] = palette[p + 2] ?? 0
+					if (alpha === 255) {
+						pixels[dst] = palette[p] ?? 0
+						pixels[dst + 1] = palette[p + 1] ?? 0
+						pixels[dst + 2] = palette[p + 2] ?? 0
+					} else if (alpha === 0) {
+						pixels[dst] = bgR
+						pixels[dst + 1] = bgG
+						pixels[dst + 2] = bgB
+					} else {
+						const inv = 255 - alpha
+						const pR = (palette[p] ?? 0) * alpha + bgR * inv + 128
+						const pG = (palette[p + 1] ?? 0) * alpha + bgG * inv + 128
+						const pB = (palette[p + 2] ?? 0) * alpha + bgB * inv + 128
+						pixels[dst] = (pR + (pR >> 8)) >> 8
+						pixels[dst + 1] = (pG + (pG >> 8)) >> 8
+						pixels[dst + 2] = (pB + (pB >> 8)) >> 8
+					}
+				}
+			}
+			return pixels
+		}
+		if (color === 0) {
+			const hasKey = trns !== undefined && trns.length >= 2
+			const key = hasKey ? ((trns[0] ?? 0) << 8) | (trns[1] ?? 0) : -1
+			for (let y = 0; y < height; y += 1) {
+				const srcRow = y * stride
+				const dstRow = y * rowBytes
+				for (let x = 0; x < columns; x += 1) {
+					const v = rows[srcRow + x] ?? 0
+					const dst = dstRow + x * 3
+					if (hasKey && v === key) {
+						pixels[dst] = bgR
+						pixels[dst + 1] = bgG
+						pixels[dst + 2] = bgB
+					} else {
+						pixels[dst] = v
+						pixels[dst + 1] = v
+						pixels[dst + 2] = v
+					}
+				}
+			}
+			return pixels
+		}
+		if (color === 2) {
+			const hasKey = trns !== undefined && trns.length >= 6
+			const keyR = hasKey ? ((trns[0] ?? 0) << 8) | (trns[1] ?? 0) : -1
+			const keyG = hasKey ? ((trns[2] ?? 0) << 8) | (trns[3] ?? 0) : -1
+			const keyB = hasKey ? ((trns[4] ?? 0) << 8) | (trns[5] ?? 0) : -1
+			for (let y = 0; y < height; y += 1) {
+				let src = y * stride
+				let dst = y * rowBytes
+				for (let x = 0; x < columns; x += 1) {
+					const r = rows[src] ?? 0
+					const g = rows[src + 1] ?? 0
+					const b = rows[src + 2] ?? 0
+					if (hasKey && r === keyR && g === keyG && b === keyB) {
+						pixels[dst] = bgR
+						pixels[dst + 1] = bgG
+						pixels[dst + 2] = bgB
+					} else {
+						pixels[dst] = r
+						pixels[dst + 1] = g
+						pixels[dst + 2] = b
+					}
+					src += 3
+					dst += 3
 				}
 			}
 			return pixels
@@ -1534,30 +1807,486 @@ export function readPNGPixels(
 	const scale = depth < 8 && color === 0 ? (PNG_DEPTH_SCALES[depth] ?? 1) : 1
 	const step = PNG_CHANNELS[color] ?? 1
 	const palette = file.palette
+	const hasGrayKey = color === 0 && trns !== undefined && trns.length >= 2
+	const grayKey = hasGrayKey ? ((trns[0] ?? 0) << 8) | (trns[1] ?? 0) : -1
+	const hasRgbKey = color === 2 && trns !== undefined && trns.length >= 6
+	const rgbKeyR = hasRgbKey ? ((trns[0] ?? 0) << 8) | (trns[1] ?? 0) : -1
+	const rgbKeyG = hasRgbKey ? ((trns[2] ?? 0) << 8) | (trns[3] ?? 0) : -1
+	const rgbKeyB = hasRgbKey ? ((trns[4] ?? 0) << 8) | (trns[5] ?? 0) : -1
 	for (let y = 0; y < height; y += 1) {
 		const start = y * stride
 		const dstRow = y * rowBytes
 		for (let column = 0; column < columns; column += 1) {
 			const dst = dstRow + column * 3
 			if (color === 3) {
-				const p = readPNGSample(rows, start, column, depth) * 3
-				pixels[dst] = palette[p] ?? 0
-				pixels[dst + 1] = palette[p + 1] ?? 0
-				pixels[dst + 2] = palette[p + 2] ?? 0
-			} else if (color === 0 || color === 4) {
-				const v = readPNGSample(rows, start, column * step, depth) * scale
-				pixels[dst] = v
-				pixels[dst + 1] = v
-				pixels[dst + 2] = v
+				const idx = readPNGSample(rows, start, column, depth)
+				const p = idx * 3
+				const alpha = trns !== undefined && idx < trns.length ? (trns[idx] ?? 255) : 255
+				if (alpha === 255) {
+					pixels[dst] = palette[p] ?? 0
+					pixels[dst + 1] = palette[p + 1] ?? 0
+					pixels[dst + 2] = palette[p + 2] ?? 0
+				} else if (alpha === 0) {
+					pixels[dst] = bgR
+					pixels[dst + 1] = bgG
+					pixels[dst + 2] = bgB
+				} else {
+					const inv = 255 - alpha
+					const pR = (palette[p] ?? 0) * alpha + bgR * inv + 128
+					const pG = (palette[p + 1] ?? 0) * alpha + bgG * inv + 128
+					const pB = (palette[p + 2] ?? 0) * alpha + bgB * inv + 128
+					pixels[dst] = (pR + (pR >> 8)) >> 8
+					pixels[dst + 1] = (pG + (pG >> 8)) >> 8
+					pixels[dst + 2] = (pB + (pB >> 8)) >> 8
+				}
+			} else if (color === 4) {
+				const base = column * step
+				const v = readPNGSample(rows, start, base, depth)
+				const alpha = readPNGSample(rows, start, base + 1, depth)
+				if (alpha === 255) {
+					pixels[dst] = v
+					pixels[dst + 1] = v
+					pixels[dst + 2] = v
+				} else if (alpha === 0) {
+					pixels[dst] = bgR
+					pixels[dst + 1] = bgG
+					pixels[dst + 2] = bgB
+				} else {
+					const inv = 255 - alpha
+					const pR = v * alpha + bgR * inv + 128
+					const pG = v * alpha + bgG * inv + 128
+					const pB = v * alpha + bgB * inv + 128
+					pixels[dst] = (pR + (pR >> 8)) >> 8
+					pixels[dst + 1] = (pG + (pG >> 8)) >> 8
+					pixels[dst + 2] = (pB + (pB >> 8)) >> 8
+				}
+			} else if (color === 6) {
+				const base = column * step
+				const r = readPNGSample(rows, start, base, depth)
+				const g = readPNGSample(rows, start, base + 1, depth)
+				const b = readPNGSample(rows, start, base + 2, depth)
+				const alpha = readPNGSample(rows, start, base + 3, depth)
+				if (alpha === 255) {
+					pixels[dst] = r
+					pixels[dst + 1] = g
+					pixels[dst + 2] = b
+				} else if (alpha === 0) {
+					pixels[dst] = bgR
+					pixels[dst + 1] = bgG
+					pixels[dst + 2] = bgB
+				} else {
+					const inv = 255 - alpha
+					const pR = r * alpha + bgR * inv + 128
+					const pG = g * alpha + bgG * inv + 128
+					const pB = b * alpha + bgB * inv + 128
+					pixels[dst] = (pR + (pR >> 8)) >> 8
+					pixels[dst + 1] = (pG + (pG >> 8)) >> 8
+					pixels[dst + 2] = (pB + (pB >> 8)) >> 8
+				}
+			} else if (color === 0) {
+				const raw =
+					depth === 16
+						? ((rows[start + column * 2] ?? 0) << 8) | (rows[start + column * 2 + 1] ?? 0)
+						: readPNGSample(rows, start, column, depth)
+				if (hasGrayKey && raw === grayKey) {
+					pixels[dst] = bgR
+					pixels[dst + 1] = bgG
+					pixels[dst + 2] = bgB
+				} else {
+					const v = depth === 16 ? (rows[start + column * 2] ?? 0) : raw * scale
+					pixels[dst] = v
+					pixels[dst + 1] = v
+					pixels[dst + 2] = v
+				}
+			} else if (depth === 16) {
+				const pxOff = start + column * 6
+				const r16 = ((rows[pxOff] ?? 0) << 8) | (rows[pxOff + 1] ?? 0)
+				const g16 = ((rows[pxOff + 2] ?? 0) << 8) | (rows[pxOff + 3] ?? 0)
+				const b16 = ((rows[pxOff + 4] ?? 0) << 8) | (rows[pxOff + 5] ?? 0)
+				if (hasRgbKey && r16 === rgbKeyR && g16 === rgbKeyG && b16 === rgbKeyB) {
+					pixels[dst] = bgR
+					pixels[dst + 1] = bgG
+					pixels[dst + 2] = bgB
+				} else {
+					pixels[dst] = rows[pxOff] ?? 0
+					pixels[dst + 1] = rows[pxOff + 2] ?? 0
+					pixels[dst + 2] = rows[pxOff + 4] ?? 0
+				}
 			} else {
 				const base = column * step
-				pixels[dst] = readPNGSample(rows, start, base, depth)
-				pixels[dst + 1] = readPNGSample(rows, start, base + 1, depth)
-				pixels[dst + 2] = readPNGSample(rows, start, base + 2, depth)
+				const r = readPNGSample(rows, start, base, depth)
+				const g = readPNGSample(rows, start, base + 1, depth)
+				const b = readPNGSample(rows, start, base + 2, depth)
+				if (hasRgbKey && r === rgbKeyR && g === rgbKeyG && b === rgbKeyB) {
+					pixels[dst] = bgR
+					pixels[dst + 1] = bgG
+					pixels[dst + 2] = bgB
+				} else {
+					pixels[dst] = r
+					pixels[dst + 1] = g
+					pixels[dst + 2] = b
+				}
 			}
 		}
 	}
 	return pixels
+}
+
+/**
+ * Reconstructs an 8-bit RGB24 {@link Raster} from inflated PNG scanlines and parsed {@link PNGFile} metadata.
+ *
+ * @param inflated - Inflated filtered PNG scanline bytes
+ * @param file - Parsed {@link PNGFile} providing header, palette, and optional transparency bytes
+ * @param options - Optional strict-length flag and background compositing color
+ * @returns Reconstructed RGB24 raster
+ *
+ * @example
+ * ```ts
+ * const raster = readPNGRaster(Uint8Array.of(0, 10, 20, 30), readPNGFile(pngBytes))
+ * ```
+ */
+export function readPNGRaster(
+	inflated: Uint8Array,
+	file: PNGFile,
+	options?: PNGRasterOptions,
+): Raster<ArrayBuffer> {
+	if (!isUint8Array(inflated)) {
+		throw new ImageError('readPNGRaster requires a Uint8Array inflated buffer.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (!isPNGFile(file)) {
+		throw new ImageError('readPNGRaster requires a valid PNGFile.', { code: 'ARGUMENT' })
+	}
+	if (options !== undefined && !isPNGRasterOptions(options)) {
+		throw new ImageError('readPNGRaster options must satisfy PNGRasterOptions.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const strict = options?.strict ?? true
+	const background = options?.background
+	const { width, height, depth, color, interlaced } = file.header
+	const channels = PNG_CHANNELS[color] ?? 1
+	const need = computePNGScanlineBytes(file.header)
+	if (inflated.length < need || (strict && inflated.length !== need)) {
+		throw new ImageError(
+			`PNG image data inflated to ${inflated.length} bytes; expected ${need} bytes for ${width}x${height}.`,
+			{ code: 'FORMAT', context: { length: inflated.length, needed: need } },
+		)
+	}
+	const step = depth < 8 ? 1 : (channels * depth) / 8
+	if (!interlaced) {
+		const stride = Math.ceil((channels * width * depth) / 8)
+		if (width === 0 || height === 0) {
+			return { width, height, samples: new Uint8Array(width * height * 3) }
+		}
+		const unfiltered = unfilterPNG(inflated, 0, height, stride, step)
+		const samples = readPNGPixels(unfiltered, width, height, stride, file, background)
+		return { width, height, samples }
+	}
+	const samples = new Uint8Array(width * height * 3)
+	let offset = 0
+	for (let pass = 0; pass < PNG_ADAM7.length; pass += 1) {
+		const entry = PNG_ADAM7[pass]
+		if (entry === undefined) continue
+		const [left, top, across, down] = entry
+		const columns = Math.floor((width - left + across - 1) / across)
+		const rows = Math.floor((height - top + down - 1) / down)
+		if (columns <= 0 || rows <= 0) continue
+		const stride = Math.ceil((channels * columns * depth) / 8)
+		const size = (stride + 1) * rows
+		const unfiltered = unfilterPNG(inflated, offset, rows, stride, step)
+		const pixels = readPNGPixels(unfiltered, columns, rows, stride, file, background)
+		for (let passY = 0; passY < rows; passY += 1) {
+			const dstRowBase = (top + passY * down) * width
+			const srcRowBase = passY * columns
+			for (let passX = 0; passX < columns; passX += 1) {
+				const src = (srcRowBase + passX) * 3
+				const dst = (dstRowBase + left + passX * across) * 3
+				samples[dst] = pixels[src] ?? 0
+				samples[dst + 1] = pixels[src + 1] ?? 0
+				samples[dst + 2] = pixels[src + 2] ?? 0
+			}
+		}
+		offset += size
+	}
+	return { width, height, samples }
+}
+
+/**
+ * Encodes an 8-bit RGB24 {@link Raster} into filtered PNG scanline bytes using fixed or adaptive filtering.
+ *
+ * @param raster - Source RGB24 raster
+ * @param filter - Optional W3C {@link PNGFilter} code applied to all rows, or omitted for adaptive SAD selection
+ * @returns Filtered scanline bytes ready for zlib compression
+ *
+ * @example
+ * ```ts
+ * encodePNGScanlines({ width: 1, height: 1, samples: Uint8Array.of(10, 20, 30) }, 0) // Uint8Array [0, 10, 20, 30]
+ * ```
+ */
+export function encodePNGScanlines(raster: Raster, filter?: PNGFilter): Uint8Array<ArrayBuffer> {
+	checkRaster(raster)
+	if (filter !== undefined && !isPNGFilter(filter)) {
+		throw new ImageError(`Invalid PNG filter (${String(filter)}).`, {
+			code: 'ARGUMENT',
+			context: { filter },
+		})
+	}
+	const { width, height, samples } = raster
+	const stride = width * 3
+	const output = new Uint8Array(height * (stride + 1))
+	if (filter === 0) {
+		for (let row = 0; row < height; row += 1) {
+			const dst = row * (stride + 1)
+			output[dst] = 0
+			output.set(samples.subarray(row * stride, (row + 1) * stride), dst + 1)
+		}
+		return output
+	}
+	if (filter !== undefined) {
+		for (let row = 0; row < height; row += 1) {
+			const current = samples.subarray(row * stride, (row + 1) * stride)
+			const previous = row > 0 ? samples.subarray((row - 1) * stride, row * stride) : undefined
+			const dst = row * (stride + 1)
+			output[dst] = filter
+			output.set(encodePNGRow(filter, current, previous, 3), dst + 1)
+		}
+		return output
+	}
+	const scratch = [
+		new Uint8Array(0),
+		new Uint8Array(stride),
+		new Uint8Array(stride),
+		new Uint8Array(stride),
+		new Uint8Array(stride),
+	] as const
+	const headEnd = Math.min(3, stride)
+	for (let row = 0; row < height; row += 1) {
+		const rowStart = row * stride
+		const prevStart = (row - 1) * stride
+		const hasPrev = row > 0
+		let bestFilter = 0
+		let bestSad = 0x7fff_ffff
+		for (let candidate = 0; candidate < 5; candidate += 1) {
+			if (candidate === 0) {
+				let sad = 0
+				for (let index = 0; index < stride; index += 1) {
+					const byte = samples[rowStart + index] ?? 0
+					sad += byte < 128 ? byte : 256 - byte
+					if (sad >= bestSad) break
+				}
+				if (sad < bestSad) {
+					bestSad = sad
+					bestFilter = 0
+				}
+			} else if (candidate === 1) {
+				const buf = scratch[1]
+				let headSad = 0
+				for (let index = 0; index < headEnd; index += 1) {
+					const diff = samples[rowStart + index] ?? 0
+					buf[index] = diff
+					headSad += diff < 128 ? diff : 256 - diff
+				}
+				if (headSad < bestSad) {
+					let sad = headSad
+					for (let index = 3; index < stride; index += 1) {
+						const diff =
+							((samples[rowStart + index] ?? 0) - (samples[rowStart + index - 3] ?? 0)) & 255
+						buf[index] = diff
+						sad += diff < 128 ? diff : 256 - diff
+						if (sad >= bestSad) break
+					}
+					if (sad < bestSad) {
+						bestSad = sad
+						bestFilter = 1
+					}
+				}
+			} else if (candidate === 2) {
+				if (!hasPrev) continue
+				const buf = scratch[2]
+				let sad = 0
+				for (let index = 0; index < stride; index += 1) {
+					const diff = ((samples[rowStart + index] ?? 0) - (samples[prevStart + index] ?? 0)) & 255
+					buf[index] = diff
+					sad += diff < 128 ? diff : 256 - diff
+					if (sad >= bestSad) break
+				}
+				if (sad < bestSad) {
+					bestSad = sad
+					bestFilter = 2
+				}
+			} else if (candidate === 3) {
+				const buf = scratch[3]
+				if (!hasPrev) {
+					let headSad = 0
+					for (let index = 0; index < headEnd; index += 1) {
+						const diff = samples[rowStart + index] ?? 0
+						buf[index] = diff
+						headSad += diff < 128 ? diff : 256 - diff
+					}
+					if (headSad < bestSad) {
+						let sad = headSad
+						for (let index = 3; index < stride; index += 1) {
+							const diff =
+								((samples[rowStart + index] ?? 0) - ((samples[rowStart + index - 3] ?? 0) >> 1)) &
+								255
+							buf[index] = diff
+							sad += diff < 128 ? diff : 256 - diff
+							if (sad >= bestSad) break
+						}
+						if (sad < bestSad) {
+							bestSad = sad
+							bestFilter = 3
+						}
+					}
+				} else {
+					let headSad = 0
+					for (let index = 0; index < headEnd; index += 1) {
+						const diff =
+							((samples[rowStart + index] ?? 0) - ((samples[prevStart + index] ?? 0) >> 1)) & 255
+						buf[index] = diff
+						headSad += diff < 128 ? diff : 256 - diff
+					}
+					if (headSad < bestSad) {
+						let sad = headSad
+						for (let index = 3; index < stride; index += 1) {
+							const left = samples[rowStart + index - 3] ?? 0
+							const up = samples[prevStart + index] ?? 0
+							const diff = ((samples[rowStart + index] ?? 0) - ((left + up) >> 1)) & 255
+							buf[index] = diff
+							sad += diff < 128 ? diff : 256 - diff
+							if (sad >= bestSad) break
+						}
+						if (sad < bestSad) {
+							bestSad = sad
+							bestFilter = 3
+						}
+					}
+				}
+			} else {
+				if (!hasPrev) continue
+				const buf = scratch[4]
+				let headSad = 0
+				for (let index = 0; index < headEnd; index += 1) {
+					const diff = ((samples[rowStart + index] ?? 0) - (samples[prevStart + index] ?? 0)) & 255
+					buf[index] = diff
+					headSad += diff < 128 ? diff : 256 - diff
+				}
+				if (headSad < bestSad) {
+					let sad = headSad
+					for (let index = 3; index < stride; index += 1) {
+						const left = samples[rowStart + index - 3] ?? 0
+						const up = samples[prevStart + index] ?? 0
+						const corner = samples[prevStart + index - 3] ?? 0
+						const estimate = left + up - corner
+						const toLeft = estimate >= left ? estimate - left : left - estimate
+						const toUp = estimate >= up ? estimate - up : up - estimate
+						const toCorner = estimate >= corner ? estimate - corner : corner - estimate
+						const predicted =
+							toLeft <= toUp && toLeft <= toCorner ? left : toUp <= toCorner ? up : corner
+						const diff = ((samples[rowStart + index] ?? 0) - predicted) & 255
+						buf[index] = diff
+						sad += diff < 128 ? diff : 256 - diff
+						if (sad >= bestSad) break
+					}
+					if (sad < bestSad) {
+						bestSad = sad
+						bestFilter = 4
+					}
+				}
+			}
+		}
+		const dst = row * (stride + 1)
+		output[dst] = bestFilter
+		if (bestFilter === 0) {
+			output.set(samples.subarray(rowStart, rowStart + stride), dst + 1)
+		} else {
+			const chosen = scratch[bestFilter]
+			if (chosen !== undefined) output.set(chosen, dst + 1)
+		}
+	}
+	return output
+}
+
+/**
+ * Assembles a complete RGB24 PNG byte sequence from dimensions and a compressed `IDAT` payload.
+ *
+ * @param width - Image width in pixels
+ * @param height - Image height in pixels
+ * @param idat - Compressed zlib `IDAT` payload bytes
+ * @param crc - Optional CRC-32 calculator over chunk tag and body bytes. Default: `computeCRC32`
+ * @returns Complete framed PNG file bytes (`PNG_SIGNATURE`, `IHDR`, `IDAT`, `IEND`)
+ *
+ * @example
+ * ```ts
+ * buildPNGImage(1, 1, Uint8Array.of(0x78, 0x01)).subarray(0, 8).length // 8
+ * ```
+ */
+export function buildPNGImage(
+	width: number,
+	height: number,
+	idat: Uint8Array,
+	crc: CRC32Handler = computeCRC32,
+): Uint8Array<ArrayBuffer> {
+	if (
+		!isSafeInteger(width) ||
+		width <= 0 ||
+		width > PNG_DIMENSION_LIMIT ||
+		!isSafeInteger(height) ||
+		height <= 0 ||
+		height > PNG_DIMENSION_LIMIT
+	) {
+		throw new ImageError(`Invalid PNG image dimensions ${String(width)}x${String(height)}.`, {
+			code: 'ARGUMENT',
+			context: { width, height },
+		})
+	}
+	if (!isUint8Array(idat)) {
+		throw new ImageError('buildPNGImage requires a Uint8Array idat payload.', { code: 'ARGUMENT' })
+	}
+	if (!isFunction(crc)) {
+		throw new ImageError('buildPNGImage crc handler must be a function.', { code: 'ARGUMENT' })
+	}
+	const idatLen = idat.length
+	const output = new Uint8Array(8 + 25 + 12 + idatLen + 12)
+	const view = new DataView(output.buffer)
+	output.set(PNG_SIGNATURE, 0)
+
+	// IHDR chunk at offset 8 (length 13)
+	view.setUint32(8, 13, false)
+	output[12] = 73
+	output[13] = 72
+	output[14] = 68
+	output[15] = 82
+	view.setUint32(16, width, false)
+	view.setUint32(20, height, false)
+	output[24] = 8
+	output[25] = 2
+	view.setUint32(29, crc(output.subarray(12, 29)) >>> 0, false)
+
+	// IDAT chunk at offset 33
+	const idatOffset = 33
+	view.setUint32(idatOffset, idatLen, false)
+	output[idatOffset + 4] = 73
+	output[idatOffset + 5] = 68
+	output[idatOffset + 6] = 65
+	output[idatOffset + 7] = 84
+	output.set(idat, idatOffset + 8)
+	view.setUint32(
+		idatOffset + 8 + idatLen,
+		crc(output.subarray(idatOffset + 4, idatOffset + 8 + idatLen)) >>> 0,
+		false,
+	)
+
+	// IEND chunk at end
+	const iendOffset = idatOffset + 12 + idatLen
+	output[iendOffset + 4] = 73
+	output[iendOffset + 5] = 69
+	output[iendOffset + 6] = 78
+	output[iendOffset + 7] = 68
+	view.setUint32(iendOffset + 8, crc(output.subarray(iendOffset + 4, iendOffset + 8)) >>> 0, false)
+	return output
 }
 
 /**
@@ -1707,39 +2436,7 @@ export async function encodePNGStream(
 			cause: signal.reason,
 		})
 	}
-	const idatLen = idatBody.length
-	const output = new Uint8Array(8 + 25 + 12 + idatLen + 12)
-	const view = new DataView(output.buffer)
-	output.set(PNG_SIGNATURE, 0)
-	view.setUint32(8, 13, false)
-	output[12] = 73
-	output[13] = 72
-	output[14] = 68
-	output[15] = 82
-	view.setUint32(16, width, false)
-	view.setUint32(20, height, false)
-	output[24] = 8
-	output[25] = 2
-	view.setUint32(29, computeCRC32(output.subarray(12, 29)), false)
-	const idatOffset = 33
-	view.setUint32(idatOffset, idatLen, false)
-	output[idatOffset + 4] = 73
-	output[idatOffset + 5] = 68
-	output[idatOffset + 6] = 65
-	output[idatOffset + 7] = 84
-	output.set(idatBody, idatOffset + 8)
-	view.setUint32(
-		idatOffset + 8 + idatLen,
-		computeCRC32(output.subarray(idatOffset + 4, idatOffset + 8 + idatLen)),
-		false,
-	)
-	const iendOffset = idatOffset + 12 + idatLen
-	output[iendOffset + 4] = 73
-	output[iendOffset + 5] = 69
-	output[iendOffset + 6] = 78
-	output[iendOffset + 7] = 68
-	view.setUint32(iendOffset + 8, 0xae42_6082, false)
-	return output
+	return buildPNGImage(width, height, idatBody)
 }
 
 /**

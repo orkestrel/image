@@ -7,7 +7,7 @@ import type {
 	NativeRasterDecoderOptions,
 } from './types.js'
 import { holds, INTRINSICS, isBoolean, isRecord, isSafeInteger } from '@orkestrel/contract'
-import { isImageLimits, isJPEGDecoderOptions, isPNGFilter } from '@src/core'
+import { isImageLimits, isJPEGDecoderOptions, isPNGFilter, isRGBColor } from '@src/core'
 
 /**
  * Checks whether an unknown value satisfies the {@link NativeInflateOptions} shape with no extra own keys.
@@ -53,11 +53,11 @@ export function isNativeDeflateOptions(value: unknown): value is NativeDeflateOp
  * Checks whether an unknown value satisfies the {@link NativePNGDecoderOptions} shape with no extra own keys.
  *
  * @param value - Value to inspect
- * @returns True if optional `checksum`, `strict`, and `limits` match their declared types; false otherwise
+ * @returns True if optional `checksum`, `strict`, `background`, and `limits` match their declared types; false otherwise
  *
  * @example
  * ```ts
- * isNativePNGDecoderOptions({ checksum: true, strict: true, limits: { side: 4096 } }) // true
+ * isNativePNGDecoderOptions({ checksum: true, strict: true, background: [255, 255, 255], limits: { side: 4096 } }) // true
  * ```
  */
 export function isNativePNGDecoderOptions(value: unknown): value is NativePNGDecoderOptions {
@@ -66,16 +66,21 @@ export function isNativePNGDecoderOptions(value: unknown): value is NativePNGDec
 		if (
 			!INTRINSICS.reflect
 				.members(value)
-				.every((key) => key === 'checksum' || key === 'strict' || key === 'limits')
+				.every(
+					(key) =>
+						key === 'checksum' || key === 'strict' || key === 'background' || key === 'limits',
+				)
 		) {
 			return false
 		}
 		const checksum = value['checksum']
 		const strict = value['strict']
+		const background = value['background']
 		const limits = value['limits']
 		return (
 			(checksum === undefined || isBoolean(checksum)) &&
 			(strict === undefined || isBoolean(strict)) &&
+			(background === undefined || isRGBColor(background)) &&
 			(limits === undefined || isImageLimits(limits))
 		)
 	})

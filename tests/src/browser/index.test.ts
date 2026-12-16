@@ -1,9 +1,11 @@
 import {
+	BROWSER_IMAGE_LIMITS,
 	decodeBrowserBitmap,
 	decodeBrowserImage,
 	drawRasterToCanvas,
 	encodeBrowserJPEG,
 	encodeBrowserPNG,
+	encodeBrowserRaster,
 	encodeBrowserWebP,
 	encodeCanvasJPEG,
 	encodeCanvasPNG,
@@ -170,5 +172,59 @@ describe('src browser image surface', () => {
 		)
 		const out = imageDataToRaster(mixed, [40, 50, 200])
 		expect(out.samples).toStrictEqual(Uint8Array.of(10, 20, 30, 40, 50, 200, 120, 75, 100))
+	})
+
+	it('enforces region and RGBA byte limits in readCanvasRaster and pre-canvas limits in readBitmapRaster', async () => {
+		expect(Object.isFrozen(BROWSER_IMAGE_LIMITS)).toBe(true)
+		expect(BROWSER_IMAGE_LIMITS).toStrictEqual({
+			side: 16_384,
+			pixels: 67_108_864,
+			bytes: 268_435_456,
+		})
+
+		const raster10 = buildImageFixtureRaster(10, 10)
+		const canvas = drawRasterToCanvas(raster10)
+		// Region 4x4 fits within side: 4, pixels: 16, bytes: 64 even when source canvas is 10x10.
+		const regionRead = readCanvasRaster(canvas, { x: 1, y: 1, width: 4, height: 4 }, undefined, {
+			side: 4,
+			pixels: 16,
+			bytes: 64,
+		})
+		expect(regionRead.width).toBe(4)
+		expect(regionRead.height).toBe(4)
+
+		// 4x4 getImageData allocates 4 * 16 = 64 bytes, so bytes: 63 throws LIMIT (even though RGB is 48 bytes).
+		const canvasByteErr = captureImageFixtureError(() =>
+			readCanvasRaster(canvas, { x: 0, y: 0, width: 4, height: 4 }, undefined, { bytes: 63 }),
+		)
+		expect(isImageError(canvasByteErr) && canvasByteErr.code === 'LIMIT').toBe(true)
+		const canvasArgErr = captureImageFixtureError(() =>
+			readCanvasRaster(canvas, undefined, undefined, { side: 0 }),
+		)
+		expect(isImageError(canvasArgErr) && canvasArgErr.code === 'ARGUMENT').toBe(true)
+
+		const bitmap = await rasterToBitmap(raster10)
+		try {
+			expect(
+				readBitmapRaster(bitmap, undefined, { side: 10, pixels: 100, bytes: 400 }),
+			).toStrictEqual(raster10)
+			const bitmapSideErr = captureImageFixtureError(() =>
+				readBitmapRaster(bitmap, undefined, { side: 9 }),
+			)
+			expect(isImageError(bitmapSideErr) && bitmapSideErr.code === 'LIMIT').toBe(true)
+			const bitmapBytesErr = captureImageFixtureError(() =>
+				readBitmapRaster(bitmap, undefined, { bytes: 399 }),
+			)
+			expect(isImageError(bitmapBytesErr) && bitmapBytesErr.code === 'LIMIT').toBe(true)
+			const bitmapArgErr = captureImageFixtureError(() =>
+				readBitmapRaster(bitmap, undefined, { side: -1 }),
+			)
+			expect(isImageError(bitmapArgErr) && bitmapArgErr.code === 'ARGUMENT').toBe(true)
+		} finally {
+			bitmap.close()
+		}
+
+		const encoded = await encodeBrowserRaster(raster10, (target) => encodeCanvasPNG(target), 'PNG')
+		expect(new PNGDecoder(encoded).decode()).toStrictEqual(raster10)
 	})
 })

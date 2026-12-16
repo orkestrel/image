@@ -8,6 +8,7 @@ import {
 	DeflateEncoder,
 	InflateDecoder,
 	isImageError,
+	PNG_DIMENSION_LIMIT,
 	PNGDecoder,
 	PNGEncoder,
 	readPNGFile,
@@ -54,9 +55,15 @@ describe('src server image surface', () => {
 		expect(isNativeInflateOptions({ limit: 4096, extra: 1 })).toBe(false)
 		expect(isNativeDeflateOptions({ level: 6 })).toBe(true)
 		expect(isNativeDeflateOptions({ level: 0 })).toBe(false)
-		expect(isNativePNGDecoderOptions({ checksum: true, strict: true, limits: { side: 100 } })).toBe(
-			true,
-		)
+		expect(
+			isNativePNGDecoderOptions({
+				checksum: true,
+				strict: true,
+				background: [10, 20, 30],
+				limits: { side: 100 },
+			}),
+		).toBe(true)
+		expect(isNativePNGDecoderOptions({ background: [0, 256, 0] })).toBe(false)
 		expect(isNativePNGDecoderOptions({ extra: 1 })).toBe(false)
 		expect(isNativePNGEncoderOptions({ level: 6, filter: 0 })).toBe(true)
 		expect(isNativePNGEncoderOptions({ filtered: false })).toBe(false)
@@ -284,5 +291,33 @@ describe('src server image surface', () => {
 			new NativePNGDecoder(badZlibHeader, { strict: true, checksum: false }).decode(),
 		)
 		expect(isImageError(headerError) && headerError.code === 'FORMAT').toBe(true)
+	})
+
+	it('composites background in NativePNGDecoder and NativeRasterDecoder and enforces limits before NativePNGEncoder allocation', () => {
+		const rgba = buildImageFixturePNG({
+			width: 2,
+			height: 1,
+			depth: 8,
+			color: 6,
+			scanlines: Uint8Array.of(0, 10, 20, 30, 0, 200, 100, 0, 128),
+		})
+		expect(
+			new NativePNGDecoder(rgba, { background: [40, 50, 200] }).decode().samples,
+		).toStrictEqual(Uint8Array.of(40, 50, 200, 120, 75, 100))
+		expect(
+			new NativeRasterDecoder(rgba, { png: { background: [40, 50, 200] } }).decode().samples,
+		).toStrictEqual(Uint8Array.of(40, 50, 200, 120, 75, 100))
+
+		const oversizedWidth = PNG_DIMENSION_LIMIT + 1
+		const oversized = {
+			width: oversizedWidth,
+			height: 1,
+			samples: new Uint8Array(oversizedWidth * 3),
+		}
+		const encoder = new NativePNGEncoder(oversized)
+		const encodeErr = captureImageFixtureError(() => encoder.encode())
+		const storedErr = captureImageFixtureError(() => encoder.stored())
+		expect(isImageError(encodeErr) && encodeErr.code === 'LIMIT').toBe(true)
+		expect(isImageError(storedErr) && storedErr.code === 'LIMIT').toBe(true)
 	})
 })
