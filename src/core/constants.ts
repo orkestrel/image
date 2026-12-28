@@ -1,4 +1,10 @@
-import type { ImageErrorCode, ImageFormat, ImageMIME, PNGFilter } from './types.js'
+import type {
+	ImageErrorCode,
+	ImageFormat,
+	ImageMIME,
+	PNGFilter,
+	RasterHeadPolarity,
+} from './types.js'
 
 /**
  * Stamps every {@link ImageError} instance for cross-realm and multi-copy recognition.
@@ -589,3 +595,43 @@ export const RESAMPLE_PRECISION = 22
  * ```
  */
 export const RESAMPLE_LIMIT = 65_536
+
+/**
+ * Holds the default starting exponent applied to class row 0 when expanding a {@link RasterHead} codebook.
+ *
+ * @example
+ * ```ts
+ * RASTER_HEAD_EXPONENT // 11
+ * ```
+ */
+export const RASTER_HEAD_EXPONENT = 11
+
+/**
+ * Holds the number of directional curvature feature channels folded per pixel by {@link RasterHead}.
+ *
+ * @example
+ * ```ts
+ * RASTER_HEAD_CHANNELS // 6
+ * ```
+ */
+export const RASTER_HEAD_CHANNELS = 6
+
+/**
+ * Holds the default spatial frequency slice stride used when folding {@link RasterHead} weights.
+ *
+ * @example
+ * ```ts
+ * RASTER_HEAD_SLICE // 3
+ * ```
+ */
+export const RASTER_HEAD_SLICE = 3
+
+/**
+ * Lists every valid {@link RasterHeadPolarity} score selection mode.
+ *
+ * @example
+ * ```ts
+ * RASTER_HEAD_POLARITIES.includes('min') // true
+ * ```
+ */
+export const RASTER_HEAD_POLARITIES: readonly RasterHeadPolarity[] = Object.freeze(['min', 'max'])

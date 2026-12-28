@@ -20,6 +20,7 @@ import type {
 	Raster,
 	RasterComposeOptions,
 	RasterDecoderOptions,
+	RasterHeadPolarity,
 	RasterLayer,
 	RGBColor,
 } from './types.js'
@@ -34,7 +35,13 @@ import {
 	isString,
 	isUint8Array,
 } from '@orkestrel/contract'
-import { IMAGE_ERROR_CODES, IMAGE_FORMATS, IMAGE_MIMES, PNG_FILTERS } from './constants.js'
+import {
+	IMAGE_ERROR_CODES,
+	IMAGE_FORMATS,
+	IMAGE_MIMES,
+	PNG_FILTERS,
+	RASTER_HEAD_POLARITIES,
+} from './constants.js'
 
 /**
  * Checks whether an unknown value is a declared {@link ImageErrorCode}.
@@ -747,5 +754,70 @@ export function isRasterDecoderOptions(value: unknown): value is RasterDecoderOp
 			(jpeg === undefined || isJPEGDecoderOptions(jpeg)) &&
 			(limits === undefined || isImageLimits(limits))
 		)
+	})
+}
+
+/**
+ * Checks whether an unknown value is a declared {@link RasterHeadPolarity}.
+ *
+ * @param value - Value to inspect
+ * @returns True if the value is `'min'` or `'max'`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isRasterHeadPolarity('min') // true
+ * isRasterHeadPolarity('avg') // false
+ * ```
+ */
+export function isRasterHeadPolarity(value: unknown): value is RasterHeadPolarity {
+	return holds(() => RASTER_HEAD_POLARITIES.some((entry) => entry === value))
+}
+
+/**
+ * Checks whether an unknown value is a non-empty printable-ASCII codebook string (`32..126`).
+ *
+ * @param value - Value to inspect
+ * @returns True if the value is a non-empty string whose code units stay within `32..126`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isRasterCodebook('+0GZe1') // true
+ * isRasterCodebook('') // false
+ * ```
+ */
+export function isRasterCodebook(value: unknown): value is string {
+	return holds(() => {
+		if (!isString(value) || value.length === 0) return false
+		for (let index = 0; index < value.length; index += 1) {
+			const code = value.charCodeAt(index)
+			if (code < 32 || code > 126) return false
+		}
+		return true
+	})
+}
+
+/**
+ * Checks whether an unknown value is a non-empty array of unique non-empty class labels.
+ *
+ * @param value - Value to inspect
+ * @returns True if every element is a unique non-empty string and no sparse slots exist; false otherwise
+ *
+ * @example
+ * ```ts
+ * isRasterHeadLabels(['0', '1']) // true
+ * isRasterHeadLabels(['0', '0']) // false
+ * ```
+ */
+export function isRasterHeadLabels(value: unknown): value is readonly string[] {
+	return holds(() => {
+		if (!isArray(value) || value.length === 0) return false
+		const seen = new Set<string>()
+		for (let index = 0; index < value.length; index += 1) {
+			if (!(index in value)) return false
+			const entry = value[index]
+			if (!isString(entry) || entry.length === 0 || seen.has(entry)) return false
+			seen.add(entry)
+		}
+		return true
 	})
 }

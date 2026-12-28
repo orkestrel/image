@@ -749,3 +749,155 @@ export interface RasterDecoderInterface {
 	/** Decodes PNG or JPEG bytes into an 8-bit RGB24 {@link Raster}, refusing unsupported formats. */
 	decode(): Raster<ArrayBuffer>
 }
+
+/**
+ * Names whether {@link RasterHeadInterface.classify} picks the lowest (`'min'`) or highest (`'max'`) class score.
+ *
+ * @example
+ * ```ts
+ * const polarity: RasterHeadPolarity = 'min'
+ * ```
+ */
+export type RasterHeadPolarity = 'min' | 'max'
+
+/**
+ * Configures a {@link RasterHead} linear classifier over single-channel raster curvature features.
+ *
+ * @remarks
+ * Supply either `codebook` (expanded through signed 64-bit integer exponentiation) or `weights`
+ * (pre-expanded frequency-domain weights of length `labels.length * modes`), never both.
+ *
+ * @example
+ * ```ts
+ * const options: RasterHeadOptions = {
+ * 	labels: ['0', '1'],
+ * 	width: 8,
+ * 	height: 8,
+ * 	weights: new Float64Array(2 * 18),
+ * 	modes: 18,
+ * }
+ * ```
+ */
+export interface RasterHeadOptions {
+	/** Lists unique class labels in row order matching the classifier weight matrix. */
+	readonly labels: readonly string[]
+	/** Holds the expected input raster width in pixels (`>= 2`). */
+	readonly width: number
+	/** Holds the expected input raster height in pixels (`>= 2`). */
+	readonly height: number
+	/** Holds an optional printable-ASCII codebook expanded per class through 64-bit exponentiation. */
+	readonly codebook?: string
+	/** Holds optional frequency-domain weights (`labels.length * modes`) used instead of `codebook`. */
+	readonly weights?: Float64Array
+	/** Holds the number of frequency modes per class when `weights` is supplied; defaults to `codebook.length`. */
+	readonly modes?: number
+	/** Holds the spatial frequency slice stride used during folding. Default: `RASTER_HEAD_SLICE` (`3`). */
+	readonly slice?: number
+	/** Holds the starting exponent applied to class row 0 when expanding `codebook`. Default: `RASTER_HEAD_EXPONENT` (`11`). */
+	readonly exponent?: number
+	/** Holds an optional per-class additive bias vector of length `labels.length`. */
+	readonly bias?: Float64Array
+	/** Selects whether `classify` returns the argmin (`'min'`) or argmax (`'max'`) label. Default: `'min'`. */
+	readonly polarity?: RasterHeadPolarity
+}
+
+/**
+ * Classifies single-channel raster pixel arrays using folded 6-channel curvature linear weights.
+ *
+ * @example
+ * ```ts
+ * const label = head.classify(pixels)
+ * ```
+ */
+export interface RasterHeadInterface {
+	/** Holds the ordered immutable class labels corresponding to each score row. */
+	readonly labels: readonly string[]
+	/** Holds the expected input raster width in pixels. */
+	readonly width: number
+	/** Holds the expected input raster height in pixels. */
+	readonly height: number
+	/** Holds the score selection polarity (`'min'` or `'max'`). */
+	readonly polarity: RasterHeadPolarity
+	/** Computes raw class scores for one flattened `width * height` pixel array. */
+	score(pixels: ArrayLike<number>): Float64Array
+	/** Returns the winning class label for one flattened `width * height` pixel array. */
+	classify(pixels: ArrayLike<number>): string
+}
+
+/**
+ * Exposes O(1) rectangular intensity sum and variance queries backed by `Float64Array` summed-area tables.
+ *
+ * @example
+ * ```ts
+ * const mean = integral.sum(0, 0, 8, 8) / 64
+ * ```
+ */
+export interface IntegralRasterInterface {
+	/** Holds the raster width in pixels. */
+	readonly width: number
+	/** Holds the raster height in pixels. */
+	readonly height: number
+	/** Returns the exact `Float64` intensity sum over the axis-aligned rectangle `(x, y, width, height)`. */
+	sum(x: number, y: number, width: number, height: number): number
+	/** Returns the population intensity variance over the axis-aligned rectangle `(x, y, width, height)`. */
+	variance(x: number, y: number, width: number, height: number): number
+}
+
+/**
+ * Configures local adaptive Sauvola binarization over an {@link IntegralRasterInterface}.
+ *
+ * @example
+ * ```ts
+ * const options: SauvolaOptions = { window: 15, weight: 0.5, range: 128 }
+ * ```
+ */
+export interface SauvolaOptions {
+	/** Holds the odd square window side length in pixels (`>= 3`). Default: `15`. */
+	readonly window?: number
+	/** Holds the standard-deviation sensitivity factor (`k`). Default: `0.5`. */
+	readonly weight?: number
+	/** Holds the dynamic range denominator (`R`). Default: `128`. */
+	readonly range?: number
+}
+
+/**
+ * Describes one axis-aligned foreground block detected by recursive XY-cut layout segmentation.
+ *
+ * @example
+ * ```ts
+ * const block: LayoutBlock = { x: 40, y: 80, width: 420, height: 600, density: 0.14 }
+ * ```
+ */
+export interface LayoutBlock {
+	/** Holds the left pixel coordinate of the block. */
+	readonly x: number
+	/** Holds the top pixel coordinate of the block. */
+	readonly y: number
+	/** Holds the block width in pixels. */
+	readonly width: number
+	/** Holds the block height in pixels. */
+	readonly height: number
+	/** Holds the fraction of foreground pixels inside the block (`0..1`). */
+	readonly density: number
+}
+
+/**
+ * Configures recursive XY-cut layout segmentation over an {@link IntegralRasterInterface}.
+ *
+ * @example
+ * ```ts
+ * const options: LayoutSegmentOptions = { threshold: 165, gap: 12, floor: 16 }
+ * ```
+ */
+export interface LayoutSegmentOptions {
+	/** Holds the foreground upper-bound luma threshold (`luma <= threshold`). Default: plateau Otsu threshold. */
+	readonly threshold?: number
+	/** Holds the minimum empty gutter width or height in pixels that triggers a split. Default: `8`. */
+	readonly gap?: number
+	/** Holds the minimum width and height in pixels for a retained block. Default: `16`. */
+	readonly floor?: number
+	/** Holds the maximum recursion depth allowed during XY splitting. Default: `16`. */
+	readonly depth?: number
+	/** Holds the minimum foreground density inside a retained block (`0..1`). Default: `0`. */
+	readonly density?: number
+}

@@ -5,8 +5,11 @@ import type {
 	ImageLimits,
 	ImageMIME,
 	ImageRegion,
+	IntegralRasterInterface,
 	JPEGComponent,
 	JPEGFrame,
+	LayoutBlock,
+	LayoutSegmentOptions,
 	PNGChunk,
 	PNGDecoderOptions,
 	PNGFile,
@@ -15,11 +18,19 @@ import type {
 	PNGRasterOptions,
 	Raster,
 	RasterComposeOptions,
+	RasterHeadPolarity,
 	ResampleKernel,
 	RGBColor,
+	SauvolaOptions,
 } from './types.js'
 import { encodeHex } from '@orkestrel/codec'
-import { isFunction, isSafeInteger, isUint8Array } from '@orkestrel/contract'
+import {
+	isFiniteNumber,
+	isFunction,
+	isObject,
+	isSafeInteger,
+	isUint8Array,
+} from '@orkestrel/contract'
 import {
 	CRC32_TABLES,
 	GIF87A_SIGNATURE,
@@ -37,6 +48,9 @@ import {
 	PNG_DIMENSION_LIMIT,
 	PNG_SAMPLE_LIMIT,
 	PNG_SIGNATURE,
+	RASTER_HEAD_CHANNELS,
+	RASTER_HEAD_EXPONENT,
+	RASTER_HEAD_SLICE,
 	RESAMPLE_LIMIT,
 	RESAMPLE_PRECISION,
 	WEBP_FORMAT_SIGNATURE,
@@ -54,7 +68,10 @@ import {
 	isPNGHeader,
 	isPNGRasterOptions,
 	isRaster,
+	isRasterCodebook,
 	isRasterComposeOptions,
+	isRasterHeadLabels,
+	isRasterHeadPolarity,
 	isRGBColor,
 } from './validators.js'
 
@@ -3432,4 +3449,852 @@ export function composeRasters(options: RasterComposeOptions): Raster<ArrayBuffe
 		}
 	}
 	return { width, height, samples }
+}
+
+/**
+ * Expands a printable-ASCII codebook into `classes * codebook.length` signed 64-bit wrapped weights.
+ *
+ * @param codebook - Non-empty printable-ASCII codebook (`32..126`)
+ * @param classes - Positive integer number of class rows to generate
+ * @param exponent - Starting integer exponent for class row 0. Default: `RASTER_HEAD_EXPONENT` (`11`)
+ * @returns Flat row-major `Float64Array` of length `classes * codebook.length`
+ *
+ * @example
+ * ```ts
+ * expandCodebookWeights('AB', 2, 11).length // 4
+ * ```
+ */
+export function expandCodebookWeights(
+	codebook: string,
+	classes: number,
+	exponent: number = RASTER_HEAD_EXPONENT,
+): Float64Array {
+	if (!isRasterCodebook(codebook)) {
+		throw new ImageError(
+			'Codebook must be a non-empty string of printable ASCII characters (32..126).',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	if (!isSafeInteger(classes) || classes < 1) {
+		throw new ImageError('Class count must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { classes },
+		})
+	}
+	if (!isSafeInteger(exponent) || exponent < 1) {
+		throw new ImageError('Exponent must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { exponent },
+		})
+	}
+	const half = 1n << 63n
+	const modulus = 1n << 64n
+	const count = codebook.length
+	const table = new Float64Array(classes * count)
+	for (let row = 0; row < classes; row += 1) {
+		const exp = BigInt(exponent + row)
+		const rowOffset = row * count
+		for (let col = 0; col < count; col += 1) {
+			const byteValue = BigInt(codebook.charCodeAt(col) & 0xff)
+			const wrapped = ((byteValue ** exp + half) % modulus) - half
+			table[rowOffset + col] = Number(wrapped)
+		}
+	}
+	return table
+}
+
+/**
+ * Folds frequency-domain class weights into a row-major `[classes, width * height * 6]` curvature matrix.
+ *
+ * @param weights - Flat frequency-domain weights of length `classes * modes`
+ * @param classes - Positive integer class count
+ * @param modes - Positive integer mode count per class
+ * @param width - Raster width in pixels (`>= 2`)
+ * @param height - Raster height in pixels (`>= 2`)
+ * @param slice - Spatial frequency slice stride (`>= 1`). Default: `RASTER_HEAD_SLICE` (`3`)
+ * @returns Folded `Float64Array` of length `classes * width * height * RASTER_HEAD_CHANNELS`
+ *
+ * @example
+ * ```ts
+ * foldRasterWeights(new Float64Array(2 * 6), 2, 6, 4, 4).length // 192
+ * ```
+ */
+export function foldRasterWeights(
+	weights: Float64Array,
+	classes: number,
+	modes: number,
+	width: number,
+	height: number,
+	slice: number = RASTER_HEAD_SLICE,
+): Float64Array {
+	if (!(weights instanceof Float64Array)) {
+		throw new ImageError('Weights must be a Float64Array.', { code: 'ARGUMENT' })
+	}
+	if (!isSafeInteger(classes) || classes < 1) {
+		throw new ImageError('Class count must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { classes },
+		})
+	}
+	if (!isSafeInteger(modes) || modes < 1) {
+		throw new ImageError('Mode count must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { modes },
+		})
+	}
+	if (!isSafeInteger(width) || width < 2 || !isSafeInteger(height) || height < 2) {
+		throw new ImageError('Raster dimensions must be safe integers >= 2.', {
+			code: 'ARGUMENT',
+			context: { width, height },
+		})
+	}
+	if (!isSafeInteger(slice) || slice < 1) {
+		throw new ImageError('Slice stride must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { slice },
+		})
+	}
+	if (weights.length !== classes * modes) {
+		throw new ImageError(
+			`Weights length ${weights.length} does not equal classes * modes (${classes * modes}).`,
+			{ code: 'ARGUMENT', context: { length: weights.length, classes, modes } },
+		)
+	}
+	for (let index = 0; index < weights.length; index += 1) {
+		const value = weights[index] ?? NaN
+		if (!Number.isFinite(value)) {
+			throw new ImageError(`Weight at index ${index} must be finite.`, {
+				code: 'ARGUMENT',
+				context: { index },
+			})
+		}
+	}
+	const channels = RASTER_HEAD_CHANNELS
+	const pixelCount = width * height
+	const foldedWidth = pixelCount * channels
+	const spanX = 2 * (width - 1)
+	const spanK = 2 * slice
+	let factorAB = 1
+	for (let divisor = 2; divisor <= Math.min(spanX, height); divisor += 1) {
+		if (spanX % divisor === 0 && height % divisor === 0) factorAB = divisor
+	}
+	const lcmAB = (spanX / factorAB) * height
+	let factorABC = 1
+	for (let divisor = 2; divisor <= Math.min(lcmAB, spanK); divisor += 1) {
+		if (lcmAB % divisor === 0 && spanK % divisor === 0) factorABC = divisor
+	}
+	const period = (lcmAB / factorABC) * spanK
+	const scale = (2 * Math.PI) / period
+	const stepX = period / spanX
+	const stepY = period / height
+	const stepK = period / slice
+	const stepHalf = period / 2
+	const sliceSq = 2 * slice * slice
+	const cosTable = period <= 4096 ? new Float64Array(period) : undefined
+	if (cosTable !== undefined) {
+		for (let phase = 0; phase < period; phase += 1) {
+			cosTable[phase] = Math.cos(phase * scale)
+		}
+	}
+	const folded = new Float64Array(classes * foldedWidth)
+	const basis = new Float64Array(modes)
+	for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+		const x = pixel % width
+		const y = Math.floor(pixel / width)
+		for (let channel = 0; channel < channels; channel += 1) {
+			const colIndex = pixel * channels + channel
+			const highBand = Math.floor(channel / slice)
+			for (let mode = 0; mode < modes; mode += 1) {
+				const termX = (Math.floor(mode / sliceSq) * x * stepX) % period
+				const termY = (y * (Math.floor(mode / spanK) % slice) * stepY) % period
+				const termK = (channel * mode * stepK) % period
+				const termH = (highBand * Math.floor(mode / slice) * stepHalf) % period
+				const phase = (termX + termY + termK + termH) % period
+				basis[mode] = cosTable !== undefined ? (cosTable[phase] ?? 0) : Math.cos(phase * scale)
+			}
+			for (let cls = 0; cls < classes; cls += 1) {
+				const srcOffset = cls * modes
+				let total = 0
+				for (let mode = 0; mode < modes; mode += 1) {
+					total += (weights[srcOffset + mode] ?? 0) * (basis[mode] ?? 0)
+				}
+				folded[cls * foldedWidth + colIndex] = total
+			}
+		}
+	}
+	return folded
+}
+
+/**
+ * Computes a mirrored first- or second-order finite-difference gradient over a flattened raster.
+ *
+ * @param pixels - Flattened single-channel pixel values of length `width * height`
+ * @param width - Raster width in pixels (`>= 2`)
+ * @param height - Raster height in pixels (`>= 2`)
+ * @param index - Flat pixel index in `0..width * height - 1`
+ * @param stride - Outer axis stride (`1` for horizontal, `width` for vertical)
+ * @param innerStride - Inner axis stride (`0` for first derivative, `1` or `width` for second derivative)
+ * @returns Scaled finite-difference gradient value
+ *
+ * @example
+ * ```ts
+ * computeRasterGradient(Uint8Array.of(0, 10, 20, 30), 2, 2, 0, 1, 0) // 20
+ * ```
+ */
+export function computeRasterGradient(
+	pixels: ArrayLike<number>,
+	width: number,
+	height: number,
+	index: number,
+	stride: number,
+	innerStride: number,
+): number {
+	if (stride !== 1 && stride !== width) {
+		throw new ImageError(`Gradient stride ${stride} must equal 1 or width (${width}).`, {
+			code: 'ARGUMENT',
+			context: { stride, width },
+		})
+	}
+	if (innerStride !== 0 && innerStride !== 1 && innerStride !== width) {
+		throw new ImageError(
+			`Inner gradient stride ${innerStride} must equal 0, 1, or width (${width}).`,
+			{ code: 'ARGUMENT', context: { innerStride, width } },
+		)
+	}
+	const isHorizontal = stride === 1
+	const coord = isHorizontal ? index % width : Math.floor(index / width)
+	const upper = isHorizontal ? width - 1 : height - 1
+	const prev = coord > 0 ? index - stride : index
+	const next = coord < upper ? index + stride : index
+	const edgeScale = coord === 0 || coord === upper ? 2 : 1
+	if (innerStride !== 0) {
+		return (
+			edgeScale *
+			(computeRasterGradient(pixels, width, height, next, innerStride, 0) -
+				computeRasterGradient(pixels, width, height, prev, innerStride, 0))
+		)
+	}
+	const nextPixel = pixels[next] ?? 0
+	const prevPixel = pixels[prev] ?? 0
+	return edgeScale * (nextPixel - prevPixel)
+}
+
+/**
+ * Scores a single-channel pixel array against a folded `[classes, width * height * 6]` matrix.
+ *
+ * @param pixels - Flattened single-channel pixels of length `width * height`
+ * @param matrix - Folded weight matrix of length `classes * width * height * RASTER_HEAD_CHANNELS`
+ * @param bias - Optional per-class additive bias vector of length `classes`
+ * @param classes - Positive integer class count
+ * @param width - Raster width in pixels (`>= 2`)
+ * @param height - Raster height in pixels (`>= 2`)
+ * @returns `Float64Array` of length `classes` holding raw class scores
+ *
+ * @example
+ * ```ts
+ * scoreRasterHead(new Uint8Array(16), new Float64Array(2 * 16 * 6), undefined, 2, 4, 4).length // 2
+ * ```
+ */
+export function scoreRasterHead(
+	pixels: ArrayLike<number>,
+	matrix: Float64Array,
+	bias: Float64Array | undefined,
+	classes: number,
+	width: number,
+	height: number,
+): Float64Array {
+	if (!isSafeInteger(classes) || classes < 1) {
+		throw new ImageError('Class count must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { classes },
+		})
+	}
+	if (!isSafeInteger(width) || width < 2 || !isSafeInteger(height) || height < 2) {
+		throw new ImageError('Raster dimensions must be safe integers >= 2.', {
+			code: 'ARGUMENT',
+			context: { width, height },
+		})
+	}
+	const pixelCount = width * height
+	const foldedWidth = pixelCount * RASTER_HEAD_CHANNELS
+	if (!(matrix instanceof Float64Array) || matrix.length !== classes * foldedWidth) {
+		throw new ImageError(
+			`Folded matrix must be a Float64Array of length ${classes * foldedWidth}.`,
+			{ code: 'ARGUMENT', context: { classes, width, height } },
+		)
+	}
+	if (bias !== undefined && (!(bias instanceof Float64Array) || bias.length !== classes)) {
+		throw new ImageError(`Bias must be a Float64Array of length ${classes}.`, {
+			code: 'ARGUMENT',
+			context: { classes },
+		})
+	}
+	if (pixels === null || typeof pixels !== 'object' || !isSafeInteger(pixels.length)) {
+		throw new ImageError('Pixels must be an ArrayLike<number> sequence.', { code: 'ARGUMENT' })
+	}
+	if (pixels.length !== pixelCount) {
+		throw new ImageError(`Expected ${pixelCount} pixels, received ${pixels.length}.`, {
+			code: 'ARGUMENT',
+			context: { expected: pixelCount, received: pixels.length },
+		})
+	}
+	if (!(pixels instanceof Uint8Array)) {
+		for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+			const sample = pixels[pixel]
+			if (typeof sample !== 'number' || !Number.isFinite(sample)) {
+				throw new ImageError(`Pixel at index ${pixel} must be a finite number.`, {
+					code: 'ARGUMENT',
+					context: { index: pixel },
+				})
+			}
+		}
+	}
+	const scores = bias !== undefined ? new Float64Array(bias) : new Float64Array(classes)
+	const channels = RASTER_HEAD_CHANNELS
+	for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+		const intensity = pixels[pixel] ?? 0
+		if (intensity === 0) continue
+		const x = pixel % width
+		const mirrorWeight = x === 0 || x === width - 1 ? 1 : 2
+		const baseScale = intensity * mirrorWeight
+		const colBase = pixel * channels
+		for (let channel = 0; channel < channels; channel += 1) {
+			const mod = channel % 3
+			const curvature =
+				mod !== 0
+					? computeRasterGradient(
+							pixels,
+							width,
+							height,
+							pixel,
+							mod === 1 ? width : 1,
+							channel < 3 ? width : 1,
+						)
+					: 2 *
+						(computeRasterGradient(pixels, width, height, pixel, 1, 0) -
+							computeRasterGradient(pixels, width, height, pixel, width, 0))
+			const feature = baseScale * curvature
+			const colIndex = colBase + channel
+			for (let cls = 0; cls < classes; cls += 1) {
+				scores[cls] = (scores[cls] ?? 0) + (matrix[cls * foldedWidth + colIndex] ?? 0) * feature
+			}
+		}
+	}
+	return scores
+}
+
+/**
+ * Selects the winning class label from raw scores under `'min'` or `'max'` polarity, keeping the first label on ties.
+ *
+ * @param scores - Class score array matching `labels.length`
+ * @param labels - Non-empty list of unique non-empty class labels
+ * @param polarity - `'min'` selects argmin; `'max'` selects argmax
+ * @returns Winning class label
+ *
+ * @example
+ * ```ts
+ * selectRasterLabel(Float64Array.of(3, -1, 2), ['a', 'b', 'c'], 'min') // 'b'
+ * ```
+ */
+export function selectRasterLabel(
+	scores: ArrayLike<number>,
+	labels: readonly string[],
+	polarity: RasterHeadPolarity,
+): string {
+	if (!isRasterHeadLabels(labels)) {
+		throw new ImageError('Labels must be a non-empty array of unique non-empty strings.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (!isRasterHeadPolarity(polarity)) {
+		throw new ImageError("Polarity must be 'min' or 'max'.", {
+			code: 'ARGUMENT',
+			context: { polarity },
+		})
+	}
+	if (scores === null || typeof scores !== 'object' || scores.length !== labels.length) {
+		throw new ImageError(`Scores length must equal labels length (${labels.length}).`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const initial = scores[0]
+	if (typeof initial !== 'number' || !Number.isFinite(initial)) {
+		throw new ImageError('Score at index 0 must be a finite number.', {
+			code: 'ARGUMENT',
+			context: { index: 0 },
+		})
+	}
+	let bestIndex = 0
+	let bestScore = initial
+	for (let index = 1; index < labels.length; index += 1) {
+		const candidate = scores[index]
+		if (typeof candidate !== 'number' || !Number.isFinite(candidate)) {
+			throw new ImageError(`Score at index ${index} must be a finite number.`, {
+				code: 'ARGUMENT',
+				context: { index },
+			})
+		}
+		if (polarity === 'min' ? candidate < bestScore : candidate > bestScore) {
+			bestScore = candidate
+			bestIndex = index
+		}
+	}
+	return labels[bestIndex] ?? labels[0] ?? ''
+}
+
+/**
+ * Converts an 8-bit RGB24 {@link Raster} into a single-channel Rec. 601 luminance byte array.
+ *
+ * @param raster - Valid 8-bit RGB24 raster
+ * @returns `Uint8Array` of length `raster.width * raster.height` with luminance values in `0..255`
+ *
+ * @example
+ * ```ts
+ * rasterToLuma({ width: 1, height: 1, samples: Uint8Array.of(255, 255, 255) })[0] // 255
+ * ```
+ */
+export function rasterToLuma(raster: Raster): Uint8Array<ArrayBuffer> {
+	if (!isRaster(raster)) {
+		throw new ImageError('Input must be a valid RGB24 Raster.', { code: 'ARGUMENT' })
+	}
+	const pixelCount = raster.width * raster.height
+	const luma = new Uint8Array(pixelCount)
+	const samples = raster.samples
+	for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+		const offset = pixel * 3
+		const red = samples[offset] ?? 0
+		const green = samples[offset + 1] ?? 0
+		const blue = samples[offset + 2] ?? 0
+		luma[pixel] = Math.min(255, Math.max(0, Math.round(0.299 * red + 0.587 * green + 0.114 * blue)))
+	}
+	return luma
+}
+
+/**
+ * Computes the plateau-midpoint Otsu binarization threshold over a single-channel 8-bit luma array.
+ *
+ * @remarks
+ * Tracks the first and last thresholds attaining the maximum between-class variance and returns
+ * their integer midpoint, so bimodal images with wide flat plateaus (such as pure red on white)
+ * resolve cleanly to the center rather than the lower edge. Callers treat `luma <= threshold` as
+ * foreground.
+ *
+ * @param luma - Non-empty single-channel 8-bit pixel buffer
+ * @returns Integer threshold in `0..255` (`127` for completely uniform buffers)
+ *
+ * @example
+ * ```ts
+ * computeOtsuThreshold(Uint8Array.of(76, 76, 255, 255)) // 165
+ * ```
+ */
+export function computeOtsuThreshold(luma: Uint8Array): number {
+	if (!isUint8Array(luma) || luma.length === 0) {
+		throw new ImageError('Otsu thresholding requires a non-empty Uint8Array.', { code: 'ARGUMENT' })
+	}
+	const hist = new Uint32Array(256)
+	const total = luma.length
+	for (let index = 0; index < total; index += 1) {
+		const value = luma[index] ?? 0
+		hist[value] = (hist[value] ?? 0) + 1
+	}
+	let totalSum = 0
+	for (let level = 0; level < 256; level += 1) {
+		totalSum += level * (hist[level] ?? 0)
+	}
+	let weightBg = 0
+	let sumBg = 0
+	let bestScore = -1
+	let firstBest = 0
+	let lastBest = 0
+	for (let threshold = 0; threshold < 256; threshold += 1) {
+		const count = hist[threshold] ?? 0
+		weightBg += count
+		if (weightBg === 0) continue
+		const weightFg = total - weightBg
+		if (weightFg === 0) break
+		sumBg += threshold * count
+		const meanBg = sumBg / weightBg
+		const meanFg = (totalSum - sumBg) / weightFg
+		const diff = meanBg - meanFg
+		const score = weightBg * weightFg * diff * diff
+		const tolerance = Math.max(1e-12, bestScore * 1e-12)
+		if (score > bestScore + tolerance) {
+			bestScore = score
+			firstBest = threshold
+			lastBest = threshold
+		} else if (bestScore >= 0 && Math.abs(score - bestScore) <= tolerance) {
+			lastBest = threshold
+		}
+	}
+	return bestScore < 0 ? 127 : Math.floor((firstBest + lastBest) / 2)
+}
+
+/**
+ * Binarizes an {@link IntegralRasterInterface} using local adaptive Sauvola thresholding.
+ *
+ * @param integral - Summed-area table over an 8-bit single-channel luminance raster
+ * @param options - Optional odd window side (`15`), sensitivity weight (`0.5`), and range (`128`)
+ * @returns `Uint8Array` of length `width * height` holding `1` for foreground and `0` for background
+ *
+ * @example
+ * ```ts
+ * const mask = binarizeSauvola(createIntegralRaster(luma, 32, 32), { window: 15 })
+ * ```
+ */
+export function binarizeSauvola(
+	integral: IntegralRasterInterface,
+	options?: SauvolaOptions,
+): Uint8Array<ArrayBuffer> {
+	if (
+		!isObject(integral) ||
+		!isSafeInteger(integral.width) ||
+		integral.width < 1 ||
+		!isSafeInteger(integral.height) ||
+		integral.height < 1 ||
+		!isFunction(integral.sum) ||
+		!isFunction(integral.variance)
+	) {
+		throw new ImageError('Sauvola binarization requires a valid IntegralRasterInterface.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const side = options?.window ?? 15
+	const weight = options?.weight ?? 0.5
+	const range = options?.range ?? 128
+	if (!isSafeInteger(side) || side < 3 || side % 2 === 0) {
+		throw new ImageError('Sauvola window must be an odd safe integer >= 3.', {
+			code: 'ARGUMENT',
+			context: { window: side },
+		})
+	}
+	if (!isFiniteNumber(weight) || weight < 0 || Object.is(weight, -0)) {
+		throw new ImageError('Sauvola weight must be a non-negative finite number.', {
+			code: 'ARGUMENT',
+			context: { weight },
+		})
+	}
+	if (!isFiniteNumber(range) || range <= 0) {
+		throw new ImageError('Sauvola range must be a positive finite number.', {
+			code: 'ARGUMENT',
+			context: { range },
+		})
+	}
+	const width = integral.width
+	const height = integral.height
+	const half = (side - 1) / 2
+	const output = new Uint8Array(width * height)
+	for (let y = 0; y < height; y += 1) {
+		const y0 = Math.max(0, y - half)
+		const y1 = Math.min(height, y + half + 1)
+		const boxH = y1 - y0
+		const rowOffset = y * width
+		for (let x = 0; x < width; x += 1) {
+			const x0 = Math.max(0, x - half)
+			const x1 = Math.min(width, x + half + 1)
+			const boxW = x1 - x0
+			const mean = integral.sum(x0, y0, boxW, boxH) / (boxW * boxH)
+			const std = Math.sqrt(integral.variance(x0, y0, boxW, boxH))
+			const cutoff = mean * (1 + weight * (std / range - 1))
+			const value = integral.sum(x, y, 1, 1)
+			output[rowOffset + x] = value <= cutoff ? 1 : 0
+		}
+	}
+	return output
+}
+
+/**
+ * Segments an {@link IntegralRasterInterface} into axis-aligned foreground blocks by recursive XY-cut.
+ *
+ * @param integral - Summed-area table over an 8-bit single-channel luminance raster
+ * @param options - Optional foreground threshold, minimum split gap, block floor, depth cap, and density floor
+ * @returns Ordered list of detected {@link LayoutBlock} regions sorted top-to-bottom, left-to-right
+ *
+ * @example
+ * ```ts
+ * const blocks = segmentRasterLayout(createIntegralRaster(luma, 100, 100), { threshold: 165 })
+ * ```
+ */
+export function segmentRasterLayout(
+	integral: IntegralRasterInterface,
+	options?: LayoutSegmentOptions,
+): readonly LayoutBlock[] {
+	if (
+		!isObject(integral) ||
+		!isSafeInteger(integral.width) ||
+		integral.width < 1 ||
+		!isSafeInteger(integral.height) ||
+		integral.height < 1 ||
+		!isFunction(integral.sum) ||
+		!isFunction(integral.variance)
+	) {
+		throw new ImageError('Layout segmentation requires a valid IntegralRasterInterface.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const gap = options?.gap ?? 8
+	const floor = options?.floor ?? 16
+	const maxDepth = options?.depth ?? 16
+	const minDensity = options?.density ?? 0
+	if (!isSafeInteger(gap) || gap < 1) {
+		throw new ImageError('Layout gap must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { gap },
+		})
+	}
+	if (!isSafeInteger(floor) || floor < 1) {
+		throw new ImageError('Layout floor must be a positive safe integer.', {
+			code: 'ARGUMENT',
+			context: { floor },
+		})
+	}
+	if (!isSafeInteger(maxDepth) || maxDepth < 0) {
+		throw new ImageError('Layout depth must be a non-negative safe integer.', {
+			code: 'ARGUMENT',
+			context: { depth: maxDepth },
+		})
+	}
+	if (
+		!isFiniteNumber(minDensity) ||
+		minDensity < 0 ||
+		minDensity > 1 ||
+		Object.is(minDensity, -0)
+	) {
+		throw new ImageError('Layout density must be a finite number in [0, 1].', {
+			code: 'ARGUMENT',
+			context: { density: minDensity },
+		})
+	}
+	if (
+		options?.threshold !== undefined &&
+		(!isFiniteNumber(options.threshold) || options.threshold < 0 || options.threshold > 255)
+	) {
+		throw new ImageError('Layout threshold must be a finite number in [0, 255].', {
+			code: 'ARGUMENT',
+			context: { threshold: options.threshold },
+		})
+	}
+	const width = integral.width
+	const height = integral.height
+	const threshold =
+		options?.threshold !== undefined
+			? options.threshold
+			: computeOtsuThreshold(
+					Uint8Array.from({ length: width * height }, (_, index) =>
+						integral.sum(index % width, Math.floor(index / width), 1, 1),
+					),
+				)
+	const blocks: LayoutBlock[] = []
+	const worklist: Array<{
+		readonly x: number
+		readonly y: number
+		readonly width: number
+		readonly height: number
+		readonly level: number
+	}> = [{ x: 0, y: 0, width, height, level: 0 }]
+
+	while (worklist.length > 0) {
+		const region = worklist.pop()
+		if (region === undefined) continue
+		const fullArea = region.width * region.height
+		const fullSum = integral.sum(region.x, region.y, region.width, region.height)
+		if (fullSum >= fullArea * 255) continue
+		if (
+			fullSum > threshold * fullArea &&
+			integral.variance(region.x, region.y, region.width, region.height) === 0
+		) {
+			continue
+		}
+
+		let minY = region.height
+		let maxY = -1
+		for (let dy = 0; dy < region.height; dy += 1) {
+			const rowSum = integral.sum(region.x, region.y + dy, region.width, 1)
+			const blank =
+				rowSum >= region.width * 255 ||
+				(rowSum > threshold * region.width &&
+					integral.variance(region.x, region.y + dy, region.width, 1) === 0)
+			if (!blank) {
+				if (dy < minY) minY = dy
+				maxY = dy
+			}
+		}
+		if (maxY < minY) continue
+
+		const tightY = region.y + minY
+		const tightH = maxY - minY + 1
+		let minX = region.width
+		let maxX = -1
+		for (let dx = 0; dx < region.width; dx += 1) {
+			const colSum = integral.sum(region.x + dx, tightY, 1, tightH)
+			const blank =
+				colSum >= tightH * 255 ||
+				(colSum > threshold * tightH && integral.variance(region.x + dx, tightY, 1, tightH) === 0)
+			if (!blank) {
+				if (dx < minX) minX = dx
+				maxX = dx
+			}
+		}
+		if (maxX < minX) continue
+
+		const tightX = region.x + minX
+		const tightW = maxX - minX + 1
+		if (tightW < floor || tightH < floor) continue
+
+		const rowLimit = region.level < maxDepth ? tightH : 0
+		let bestRowGap = 0
+		let bestRowSplit = -1
+		let rowRunStart = -1
+		for (let dy = 0; dy < rowLimit; dy += 1) {
+			const rowSum = integral.sum(tightX, tightY + dy, tightW, 1)
+			const blank =
+				rowSum >= tightW * 255 ||
+				(rowSum > threshold * tightW && integral.variance(tightX, tightY + dy, tightW, 1) === 0)
+			if (blank) {
+				if (rowRunStart < 0) rowRunStart = dy
+				const runLen = dy - rowRunStart + 1
+				if (runLen > bestRowGap) {
+					bestRowGap = runLen
+					bestRowSplit = rowRunStart + Math.floor(runLen / 2)
+				}
+			} else {
+				rowRunStart = -1
+			}
+		}
+		const colLimit = region.level < maxDepth ? tightW : 0
+		let bestColGap = 0
+		let bestColSplit = -1
+		let colRunStart = -1
+		for (let dx = 0; dx < colLimit; dx += 1) {
+			const colSum = integral.sum(tightX + dx, tightY, 1, tightH)
+			const blank =
+				colSum >= tightH * 255 ||
+				(colSum > threshold * tightH && integral.variance(tightX + dx, tightY, 1, tightH) === 0)
+			if (blank) {
+				if (colRunStart < 0) colRunStart = dx
+				const runLen = dx - colRunStart + 1
+				if (runLen > bestColGap) {
+					bestColGap = runLen
+					bestColSplit = colRunStart + Math.floor(runLen / 2)
+				}
+			} else {
+				colRunStart = -1
+			}
+		}
+
+		if (bestRowGap >= gap || bestColGap >= gap) {
+			if (bestColGap >= gap && bestColGap > bestRowGap && bestColSplit > 0) {
+				worklist.push({
+					x: tightX + bestColSplit,
+					y: tightY,
+					width: tightW - bestColSplit,
+					height: tightH,
+					level: region.level + 1,
+				})
+				worklist.push({
+					x: tightX,
+					y: tightY,
+					width: bestColSplit,
+					height: tightH,
+					level: region.level + 1,
+				})
+				continue
+			}
+			if (bestRowGap >= gap && bestRowSplit > 0) {
+				worklist.push({
+					x: tightX,
+					y: tightY + bestRowSplit,
+					width: tightW,
+					height: tightH - bestRowSplit,
+					level: region.level + 1,
+				})
+				worklist.push({
+					x: tightX,
+					y: tightY,
+					width: tightW,
+					height: bestRowSplit,
+					level: region.level + 1,
+				})
+				continue
+			}
+		}
+
+		const area = tightW * tightH
+		const boxSum = integral.sum(tightX, tightY, tightW, tightH)
+		const darkEstimate =
+			threshold >= 255 ? 1 : Math.max(0, Math.min(1, (255 - boxSum / area) / (255 - threshold)))
+		if (darkEstimate >= minDensity) {
+			blocks.push({ x: tightX, y: tightY, width: tightW, height: tightH, density: darkEstimate })
+		}
+	}
+
+	return blocks.toSorted((left, right) =>
+		left.y !== right.y ? left.y - right.y : left.x - right.x,
+	)
+}
+
+/**
+ * Computes a 64-bit box-averaged perceptual difference hash (`dHash`) over a single-channel luma array.
+ *
+ * @param luma - Flattened 8-bit single-channel pixels of length `width * height`
+ * @param width - Raster width in pixels (`>= 1`)
+ * @param height - Raster height in pixels (`>= 1`)
+ * @returns Unsigned 64-bit difference hash (`0n..2n**64n - 1n`)
+ *
+ * @example
+ * ```ts
+ * computeDifferenceHash(new Uint8Array(64), 8, 8) // 0n
+ * ```
+ */
+export function computeDifferenceHash(luma: Uint8Array, width: number, height: number): bigint {
+	if (!isUint8Array(luma)) {
+		throw new ImageError('Difference hash requires a Uint8Array luma buffer.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (!isSafeInteger(width) || width < 1 || !isSafeInteger(height) || height < 1) {
+		throw new ImageError('Difference hash dimensions must be positive safe integers.', {
+			code: 'ARGUMENT',
+			context: { width, height },
+		})
+	}
+	const total = width * height
+	if (!isSafeInteger(total) || luma.length !== total) {
+		throw new ImageError(`Expected ${total} luma bytes, received ${luma.length}.`, {
+			code: 'ARGUMENT',
+			context: { expected: total, received: luma.length },
+		})
+	}
+	const cols = 9
+	const rows = 8
+	const grid = new Float64Array(cols * rows)
+	for (let gy = 0; gy < rows; gy += 1) {
+		const y0 = Math.floor((gy * height) / rows)
+		const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * height) / rows))
+		for (let gx = 0; gx < cols; gx += 1) {
+			const x0 = Math.floor((gx * width) / cols)
+			const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * width) / cols))
+			let cellSum = 0
+			let cellCount = 0
+			for (let y = y0; y < Math.min(height, y1); y += 1) {
+				const rowOffset = y * width
+				for (let x = x0; x < Math.min(width, x1); x += 1) {
+					cellSum += luma[rowOffset + x] ?? 0
+					cellCount += 1
+				}
+			}
+			grid[gy * cols + gx] = cellCount > 0 ? cellSum / cellCount : 0
+		}
+	}
+	let hash = 0n
+	for (let gy = 0; gy < rows; gy += 1) {
+		const rowOffset = gy * cols
+		for (let gx = 0; gx < cols - 1; gx += 1) {
+			const left = grid[rowOffset + gx] ?? 0
+			const right = grid[rowOffset + gx + 1] ?? 0
+			if (left > right) {
+				hash |= 1n << BigInt(gy * 8 + gx)
+			}
+		}
+	}
+	return hash
 }

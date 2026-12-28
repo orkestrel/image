@@ -2,6 +2,7 @@ import type {
 	DeflateEncoderInterface,
 	InflateDecoderInterface,
 	InflateDecoderOptions,
+	IntegralRasterInterface,
 	JPEGDecoderInterface,
 	JPEGDecoderOptions,
 	PNGDecoderInterface,
@@ -10,13 +11,17 @@ import type {
 	Raster,
 	RasterDecoderInterface,
 	RasterDecoderOptions,
+	RasterHeadInterface,
+	RasterHeadOptions,
 } from './types.js'
 import { DeflateEncoder } from './DeflateEncoder.js'
 import { InflateDecoder } from './InflateDecoder.js'
+import { IntegralRaster } from './IntegralRaster.js'
 import { JPEGDecoder } from './JPEGDecoder.js'
 import { PNGDecoder } from './PNGDecoder.js'
 import { PNGEncoder } from './PNGEncoder.js'
 import { RasterDecoder } from './RasterDecoder.js'
+import { RasterHead } from './RasterHead.js'
 
 /**
  * Creates a pure-TypeScript {@link InflateDecoder} bound to compressed zlib or raw deflate bytes.
@@ -122,4 +127,46 @@ export function createRasterDecoder(
 	options?: RasterDecoderOptions,
 ): RasterDecoderInterface {
 	return new RasterDecoder(bytes, options)
+}
+
+/**
+ * Creates a {@link RasterHead} linear classifier over folded 6-channel curvature features.
+ *
+ * @param options - Labels, dimensions, polarity, optional bias, and either `codebook` or `weights`
+ * @returns A {@link RasterHeadInterface} instance
+ *
+ * @example
+ * ```ts
+ * const head = createRasterHead({
+ * 	labels: ['a', 'b'],
+ * 	width: 4,
+ * 	height: 4,
+ * 	weights: new Float64Array(2 * 6),
+ * 	modes: 6,
+ * })
+ * ```
+ */
+export function createRasterHead(options: RasterHeadOptions): RasterHeadInterface {
+	return new RasterHead(options)
+}
+
+/**
+ * Creates an {@link IntegralRaster} over a flattened 8-bit single-channel luminance array.
+ *
+ * @param luma - Flattened 8-bit single-channel pixels of length `width * height`
+ * @param width - Raster width in pixels (`>= 1`)
+ * @param height - Raster height in pixels (`>= 1`)
+ * @returns An {@link IntegralRasterInterface} instance
+ *
+ * @example
+ * ```ts
+ * const integral = createIntegralRaster(new Uint8Array(16), 4, 4)
+ * ```
+ */
+export function createIntegralRaster(
+	luma: Uint8Array,
+	width: number,
+	height: number,
+): IntegralRasterInterface {
+	return new IntegralRaster(luma, width, height)
 }
